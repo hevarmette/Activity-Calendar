@@ -80,10 +80,16 @@ export interface WorkoutStep {
  *   durationType = "repeatUntilStepsCmplt"
  *   durationValue = messageIndex of the first step to repeat back to
  *   targetValue = number of repetitions
+ *
+ * Repeat groups may be nested: the inner repeat is flattened first, so its
+ * loop-back index always points to the first step it covers.
  */
 export interface RepeatStep {
-	/** The steps to repeat (warmup/interval/rest inside the group). */
-	steps: WorkoutStep[];
+	/**
+	 * The steps to repeat (warmup/interval/rest inside the group). May itself
+	 * contain RepeatSteps, allowing intervals to be nested (e.g. 3 × [2 × [400m, rest], 3min rest]).
+	 */
+	steps: WorkoutStepOrRepeat[];
 
 	/** Number of repetitions. */
 	repeatCount: number;

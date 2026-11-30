@@ -1,5 +1,4 @@
 import { Hono } from "hono";
-import { TIMEZONE } from "../config.js";
 import sql, { resolveReadSchema, UnknownSchemaError } from "../db.js";
 
 export const similarRoutes = new Hono();
@@ -34,7 +33,7 @@ similarRoutes.get("/:activityId", async (c) => {
 		WITH normalized AS (
 			SELECT
 				a.activity_id, a.activity_name,
-				COALESCE(a.local_timestamp, a.timestamp AT TIME ZONE ${TIMEZONE}) AS local_timestamp,
+				COALESCE(a.local_timestamp, a.timestamp::timestamp) AS local_timestamp,
 				s.total_distance, s.total_timer_time,
 				LOWER(TRIM(regexp_replace(a.activity_name, '\s+', ' ', 'g'))) AS norm_name
 			FROM ${sql(schema)}.activity a

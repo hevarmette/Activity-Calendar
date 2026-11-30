@@ -1,5 +1,4 @@
 import { Hono } from "hono";
-import { TIMEZONE } from "../config.js";
 import sql, { resolveReadSchema, UnknownSchemaError } from "../db.js";
 
 export const reportRoutes = new Hono();
@@ -44,7 +43,7 @@ reportRoutes.get("/", async (c) => {
 		)
 		SELECT
 			a.activity_id,
-			COALESCE(a.local_timestamp, a.timestamp AT TIME ZONE ${TIMEZONE}) AS local_timestamp,
+			COALESCE(a.local_timestamp, a.timestamp::timestamp) AS local_timestamp,
 			s.sport,
 			-- Split the activity's adjusted distance/duration across its sessions
 			-- in proportion to each leg's share of the raw session totals. Fall

@@ -40,21 +40,19 @@ function estimateStepSeconds(step: WorkoutStep, sport: WorkoutSport): number {
 	return 60;
 }
 
-/** Flatten steps into preview segments, expanding repeat groups. */
+/** Flatten steps into preview segments, expanding (possibly nested) repeat groups. */
 function buildSegments(steps: WorkoutStepOrRepeat[], sport: WorkoutSport): PreviewSegment[] {
 	const segments: PreviewSegment[] = [];
 
 	for (const item of steps) {
 		if (isRepeatStep(item)) {
 			for (let rep = 0; rep < item.repeatCount; rep++) {
-				for (const inner of item.steps) {
-					segments.push({
-						name: inner.name,
-						intensity: inner.intensity,
-						estimatedSeconds: estimateStepSeconds(inner, sport),
-						repeatBadge: rep === 0 ? item.repeatCount : undefined,
-					});
+				const inner = buildSegments(item.steps, sport);
+				// Badge the first segment of the first repetition; keep any deeper badge it already has.
+				if (rep === 0 && inner[0] && inner[0].repeatBadge === undefined) {
+					inner[0] = { ...inner[0], repeatBadge: item.repeatCount };
 				}
+				segments.push(...inner);
 			}
 		} else {
 			segments.push({
@@ -88,15 +86,13 @@ function computeTotals(
 		}
 	}
 
-	for (const item of steps) {
-		if (isRepeatStep(item)) {
-			for (const inner of item.steps) {
-				processStep(inner, item.repeatCount);
-			}
-		} else {
-			processStep(item, 1);
+	function walk(items: WorkoutStepOrRepeat[], multiplier: number) {
+		for (const item of items) {
+			if (isRepeatStep(item)) walk(item.steps, multiplier * item.repeatCount);
+			else processStep(item, multiplier);
 		}
 	}
+	walk(steps, 1);
 
 	return { totalSeconds, totalMeters };
 }

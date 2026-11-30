@@ -242,6 +242,8 @@ export interface CreateActivityPayload {
   category?: string;
   /** Local timestamp as ISO string without timezone (YYYY-MM-DDTHH:mm:ss). */
   localTimestamp: string;
+  /** Start instant as a UTC ISO string (from the browser); the server stores it as the absolute time. */
+  startTimestamp?: string;
   /** Total activity duration in seconds. */
   duration: number;
   /** Total activity distance in meters. If provided, used for adjusted_distance and session total_distance. */

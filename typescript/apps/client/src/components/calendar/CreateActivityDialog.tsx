@@ -193,7 +193,9 @@ export function CreateActivityDialog({ open, onClose, initialDate }: Props) {
 			sport,
 			subSport,
 			category: category.trim() || undefined,
-			localTimestamp: startTime.replace("T", "T").padEnd(19, ":00"),
+			localTimestamp: startTime.padEnd(19, ":00"),
+			// The browser knows the user's real UTC offset; send the absolute instant too.
+			startTimestamp: new Date(startTime).toISOString(),
 			duration: durationSec,
 			distance: distance ? lapDistanceToMeters(Number.parseFloat(distance), distanceUnit) : undefined,
 			workoutFeel: feel,
@@ -411,17 +413,35 @@ export function CreateActivityDialog({ open, onClose, initialDate }: Props) {
 
 				{/* Effort slider */}
 				<div>
-					<label htmlFor="create-effort" className="text-xs font-medium text-gray-400 block mb-1">
-						Perceived Effort{effort != null ? `: ${effort} — ${EFFORT_LABELS[effort] ?? ""}` : ""}
-					</label>
+					<div className="flex items-center justify-between gap-3 mb-1">
+						<label htmlFor="create-effort" className="text-xs font-medium text-gray-400">
+							Perceived Effort{effort != null ? `: ${effort} — ${EFFORT_LABELS[effort] ?? ""}` : ""}
+						</label>
+						{effort == null ? (
+							<span className="text-xs text-gray-600">Not set</span>
+						) : (
+							<button
+								type="button"
+								onClick={() => setEffort(null)}
+								className="text-xs text-gray-500 hover:text-gray-300 transition-colors"
+							>
+								Clear
+							</button>
+						)}
+					</div>
 					<input
 						id="create-effort"
 						type="range"
 						min={1}
 						max={10}
-						value={effort ?? 5}
+						value={effort ?? 1}
 						onChange={(e) => setEffort(Number(e.target.value))}
-						className="w-full accent-red-600"
+						onClick={(e) => {
+							// A click without movement does not fire onChange, so a click on the
+							// thumb while unset would otherwise leave effort null.
+							if (effort == null) setEffort(Number(e.currentTarget.value));
+						}}
+						className={`effort-slider w-full accent-red-600 ${effort == null ? "effort-slider-unset" : ""}`}
 					/>
 					<div className="flex justify-between text-[10px] text-gray-600 mt-0.5">
 						{Array.from({ length: 10 }, (_, i) => (

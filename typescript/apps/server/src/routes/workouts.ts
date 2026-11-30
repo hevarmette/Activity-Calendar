@@ -46,7 +46,13 @@
  *   When scheduled_date is set, filename is the date (e.g., "2026-08-18.fit").
  */
 
-import { type WorkoutDefinition, type WorkoutStepOrRepeat, isRepeatStep } from "@activity-calendar/shared";
+import {
+	type RepeatStep,
+	type WorkoutDefinition,
+	type WorkoutStep,
+	type WorkoutStepOrRepeat,
+	isRepeatStep,
+} from "@activity-calendar/shared";
 import { Encoder, Profile } from "@garmin/fitsdk";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -66,12 +72,29 @@ const stepSchema = z.object({
 	intensity: z.enum(["active", "rest", "warmup", "cooldown", "recovery", "interval"]),
 });
 
-const repeatStepSchema = z.object({
-	steps: z.array(stepSchema).min(1),
-	repeatCount: z.number().int().min(1).max(99),
-});
+/** Maximum repeat nesting depth accepted by the API (a top-level repeat is depth 1). */
+const MAX_REPEAT_DEPTH = 4;
 
-const workoutStepOrRepeatSchema = z.union([repeatStepSchema, stepSchema]);
+// Repeat groups may contain other repeat groups (nested intervals), so the schema is recursive.
+const repeatStepSchema: z.ZodType<RepeatStep, z.ZodTypeDef, unknown> = z.lazy(() =>
+	z.object({
+		steps: z.array(workoutStepOrRepeatSchema).min(1),
+		repeatCount: z.number().int().min(1).max(99),
+	}),
+);
+
+const workoutStepOrRepeatSchema: z.ZodType<WorkoutStepOrRepeat, z.ZodTypeDef, unknown> = z.lazy(() =>
+	z.union([repeatStepSchema, stepSchema]),
+);
+
+/** Deepest repeat nesting in a step list (0 when there are no repeats). */
+function repeatDepth(steps: WorkoutStepOrRepeat[]): number {
+	let max = 0;
+	for (const s of steps) {
+		if (isRepeatStep(s)) max = Math.max(max, 1 + repeatDepth(s.steps));
+	}
+	return max;
+}
 
 const workoutDefinitionSchema = z.object({
 	name: z.string().min(1).max(50),
@@ -179,7 +202,7 @@ function encodeCustomTargetHigh(targetType: string, value?: number): number {
  * Flatten WorkoutStepOrRepeat[] into indexed FIT workout step messages.
  *
  * Single steps become one WORKOUT_STEP message each.
- * RepeatStep groups expand to: [inner steps...] + [repeat step].
+ * RepeatStep groups expand to: [inner steps...] + [repeat step]; nested groups expand recursively.
  * The repeat step uses durationType="repeatUntilStepsCmplt",
  * durationValue=index of first step in the group, and
  * targetValue=repeatCount.
@@ -198,31 +221,28 @@ interface FlatStep {
 	intensity: string;
 }
 
-function flattenSteps(steps: WorkoutStepOrRepeat[]): FlatStep[] {
-	const flat: FlatStep[] = [];
-	let idx = 0;
+function toFlatStep(step: WorkoutStep, messageIndex: number): FlatStep {
+	return {
+		messageIndex,
+		wktStepName: step.name,
+		durationType: DURATION_TYPE_MAP[step.durationType],
+		durationValue: encodeDurationValue(step.durationType, step.durationValue),
+		targetType: TARGET_TYPE_MAP[step.targetType],
+		targetValue: 0, // 0 = custom target range
+		customTargetValueLow: encodeCustomTargetLow(step.targetType, step.customTargetValueLow),
+		customTargetValueHigh: encodeCustomTargetHigh(step.targetType, step.customTargetValueHigh),
+		intensity: INTENSITY_MAP[step.intensity],
+	};
+}
 
+/** Recursively append steps to `flat`; nested repeats are emitted before their parent's repeat step. */
+function flattenInto(steps: WorkoutStepOrRepeat[], flat: FlatStep[]): void {
 	for (const step of steps) {
 		if (isRepeatStep(step)) {
-			// Write inner steps first
-			const groupStartIdx = idx;
-			for (const inner of step.steps) {
-				flat.push({
-					messageIndex: idx,
-					wktStepName: inner.name,
-					durationType: DURATION_TYPE_MAP[inner.durationType],
-					durationValue: encodeDurationValue(inner.durationType, inner.durationValue),
-					targetType: TARGET_TYPE_MAP[inner.targetType],
-					targetValue: 0, // 0 = custom target range
-					customTargetValueLow: encodeCustomTargetLow(inner.targetType, inner.customTargetValueLow),
-					customTargetValueHigh: encodeCustomTargetHigh(inner.targetType, inner.customTargetValueHigh),
-					intensity: INTENSITY_MAP[inner.intensity],
-				});
-				idx++;
-			}
-			// Write the repeat step itself
+			const groupStartIdx = flat.length;
+			flattenInto(step.steps, flat);
 			flat.push({
-				messageIndex: idx,
+				messageIndex: flat.length,
 				durationType: "repeatUntilStepsCmplt",
 				durationValue: groupStartIdx, // index of first step to loop back to
 				targetType: "open",
@@ -231,23 +251,15 @@ function flattenSteps(steps: WorkoutStepOrRepeat[]): FlatStep[] {
 				customTargetValueHigh: 0,
 				intensity: "active",
 			});
-			idx++;
 		} else {
-			flat.push({
-				messageIndex: idx,
-				wktStepName: step.name,
-				durationType: DURATION_TYPE_MAP[step.durationType],
-				durationValue: encodeDurationValue(step.durationType, step.durationValue),
-				targetType: TARGET_TYPE_MAP[step.targetType],
-				targetValue: 0,
-				customTargetValueLow: encodeCustomTargetLow(step.targetType, step.customTargetValueLow),
-				customTargetValueHigh: encodeCustomTargetHigh(step.targetType, step.customTargetValueHigh),
-				intensity: INTENSITY_MAP[step.intensity],
-			});
-			idx++;
+			flat.push(toFlatStep(step, flat.length));
 		}
 	}
+}
 
+function flattenSteps(steps: WorkoutStepOrRepeat[]): FlatStep[] {
+	const flat: FlatStep[] = [];
+	flattenInto(steps, flat);
 	return flat;
 }
 
@@ -312,6 +324,9 @@ workoutsRoutes.post("/generate", async (c) => {
 	}
 
 	const workout = result.data as WorkoutDefinition;
+	if (repeatDepth(workout.steps) > MAX_REPEAT_DEPTH) {
+		return c.json({ error: `Repeat groups may be nested at most ${MAX_REPEAT_DEPTH} levels deep` }, 400);
+	}
 
 	try {
 		const uint8Array = encodeFitWorkout(workout, Date.now() % 2147483647);
@@ -372,6 +387,9 @@ workoutsRoutes.post("/", async (c) => {
 	}
 
 	const workout = result.data;
+	if (repeatDepth(workout.steps) > MAX_REPEAT_DEPTH) {
+		return c.json({ error: `Repeat groups may be nested at most ${MAX_REPEAT_DEPTH} levels deep` }, 400);
+	}
 
 	const rows = await sql`
 		INSERT INTO ${sql(SCHEMA)}.workout (name, sport, description, definition, scheduled_date)
@@ -432,6 +450,9 @@ workoutsRoutes.put("/:id", async (c) => {
 	}
 
 	const workout = result.data;
+	if (repeatDepth(workout.steps) > MAX_REPEAT_DEPTH) {
+		return c.json({ error: `Repeat groups may be nested at most ${MAX_REPEAT_DEPTH} levels deep` }, 400);
+	}
 
 	const rows = await sql`
 		UPDATE ${sql(SCHEMA)}.workout

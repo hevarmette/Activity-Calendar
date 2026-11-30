@@ -8,6 +8,17 @@ const sql = postgres({
 	password: process.env.DB_PASSWORD || "",
 	max: 10,
 	idle_timeout: 20,
+	types: {
+		// `timestamp without time zone` (activity.local_timestamp) is wall-clock time. Return it as a
+		// timezone-less ISO string instead of a Date, which would be interpreted in the Node
+		// process's timezone and shift the displayed time whenever server and browser differ.
+		timestampNaive: {
+			to: 1114,
+			from: [1114],
+			serialize: (x: string) => x,
+			parse: (x: string) => x.replace(" ", "T"),
+		},
+	},
 	transform: {
 	  column: { from: postgres.toCamel },
 	},

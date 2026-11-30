@@ -93,7 +93,8 @@ function findInsertIndex(steps: WorkoutStepOrRepeat[]): number {
  * Handles every combination of root/group source and destination:
  * - root → root: reorder top-level items
  * - root → group: nest a top-level WorkoutStep into a repeat group. Rejected if
- *   the moved item is itself a RepeatStep (no nesting repeats inside groups).
+ *   the moved item is itself a RepeatStep (nesting a repeat is done via the group's
+ *   "Add nested repeat" button, not by dragging).
  * - group → root: extract an inner step to the top level. If the source group
  *   becomes empty it is removed from root.
  * - group → group (same or different) and within-group reordering.
@@ -121,8 +122,9 @@ function applyMoveItem(state: WorkoutBuilderState, from: Loc, to: Loc): WorkoutB
 		if (!moved) return state;
 	}
 
-	// Disallow nesting a repeat group inside another group.
-	if (to.kind === "group" && isRepeatStep(moved)) return state;
+	// Dragging does not nest repeat groups (use the group's "Add nested repeat"
+	// button for that). A nested repeat may still be reordered within its own group.
+	if (to.kind === "group" && isRepeatStep(moved) && !(from.kind === "group" && from.group === to.group)) return state;
 
 	// No-op: dropping onto itself.
 	if (
@@ -143,18 +145,12 @@ function applyMoveItem(state: WorkoutBuilderState, from: Loc, to: Loc): WorkoutB
 		steps[from.group] = { ...grp, steps: newInner };
 	}
 
-	// ─── Resolve the destination, compensating for the removal above ─────────
-	// When both source and destination live in the same container and the source
-	// sits before the destination, the removal shifts the destination index down.
+	// ─── Resolve the destination ─────────────────────────────────────────────
+	// `to.index` is the item's FINAL position (array-move semantics, matching what
+	// dnd-kit reports for the item dropped on), so no compensation is needed for
+	// same-container moves: after removing the source we insert at `to.index`.
+	// Moving down by one therefore passes `index + 1`.
 	const to2: Loc = { ...to };
-	if (from.kind === "root" && to2.kind === "root" && from.index < to2.index) {
-		to2.index -= 1;
-	} else if (from.kind === "group" && to2.kind === "group" && from.group === to2.group && from.index < to2.index) {
-		to2.index -= 1;
-	}
-	// If a group sitting before the destination in root was removed (empty-group
-	// cleanup happens later), the destination root index may also shift; we handle
-	// empty-group removal after insertion to keep index math simple.
 
 	// ─── Insert into destination ─────────────────────────────────────────────
 	if (to2.kind === "root") {
@@ -169,7 +165,7 @@ function applyMoveItem(state: WorkoutBuilderState, from: Loc, to: Loc): WorkoutB
 		if (!grp || !isRepeatStep(grp)) return state;
 		const newInner = [...grp.steps];
 		const clamped = Math.max(0, Math.min(to2.index, newInner.length));
-		newInner.splice(clamped, 0, moved as WorkoutStep);
+		newInner.splice(clamped, 0, moved);
 		steps[destGroupIdx] = { ...grp, steps: newInner };
 	}
 
@@ -223,9 +219,7 @@ function reducer(state: WorkoutBuilderState, action: Action): WorkoutBuilderStat
 			const original = steps[action.index];
 			if (!original) return state;
 			// Deep copy for repeat groups
-			const copy = isRepeatStep(original)
-				? { ...original, steps: original.steps.map((s) => ({ ...s })) }
-				: { ...original };
+			const copy: WorkoutStepOrRepeat = structuredClone(original);
 			steps.splice(action.index + 1, 0, copy);
 			return { ...state, steps };
 		}
@@ -250,18 +244,14 @@ function validate(state: WorkoutBuilderState): ValidationErrors {
 	if (!state.name.trim()) errors.name = "Workout name is required";
 	if (state.steps.length === 0) errors.steps = "At least one step is required";
 
-	for (const step of state.steps) {
-		if (isRepeatStep(step)) {
-			for (const inner of step.steps) {
-				if (inner.durationType !== "open" && (!inner.durationValue || inner.durationValue <= 0)) {
-					errors.steps = "All steps with time/distance duration need a value > 0";
-					break;
-				}
-			}
-		} else if (step.durationType !== "open" && (!step.durationValue || step.durationValue <= 0)) {
-			errors.steps = "All steps with time/distance duration need a value > 0";
-		}
-		if (errors.steps) break;
+	const hasInvalidDuration = (items: WorkoutStepOrRepeat[]): boolean =>
+		items.some((item) =>
+			isRepeatStep(item)
+				? hasInvalidDuration(item.steps)
+				: item.durationType !== "open" && (!item.durationValue || item.durationValue <= 0),
+		);
+	if (hasInvalidDuration(state.steps)) {
+		errors.steps = "All steps with time/distance duration need a value > 0";
 	}
 
 	return errors;

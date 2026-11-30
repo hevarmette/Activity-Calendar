@@ -28,7 +28,6 @@
  * Requires the pg_trgm extension to be enabled in the database.
  */
 import { Hono } from "hono";
-import { TIMEZONE } from "../config.js";
 import sql, { resolveReadSchema, UnknownSchemaError } from "../db.js";
 
 export const searchRoutes = new Hono();
@@ -77,7 +76,7 @@ searchRoutes.get("/", async (c) => {
 			const rows = await sql`
 				SELECT
 					a.activity_id,
-					COALESCE(a.local_timestamp, a.timestamp AT TIME ZONE ${TIMEZONE}) AS local_timestamp,
+					COALESCE(a.local_timestamp, a.timestamp::timestamp) AS local_timestamp,
 					a.activity_name, a.description, a.category, a.num_sessions,
 					s.sport, s.sub_sport, s.total_distance, s.total_timer_time,
 					s.total_calories, s.total_ascent, s.total_descent,
@@ -108,7 +107,7 @@ searchRoutes.get("/", async (c) => {
 		const rows = await sql`
 			SELECT
 				a.activity_id,
-				COALESCE(a.local_timestamp, a.timestamp AT TIME ZONE ${TIMEZONE}) AS local_timestamp,
+				COALESCE(a.local_timestamp, a.timestamp::timestamp) AS local_timestamp,
 				a.activity_name, a.description, a.category, a.num_sessions,
 				s.sport, s.sub_sport, s.total_distance, s.total_timer_time,
 				s.total_calories, s.total_ascent, s.total_descent,
@@ -136,7 +135,7 @@ searchRoutes.get("/", async (c) => {
 	const rows = await sql`
 		SELECT
 			a.activity_id,
-			COALESCE(a.local_timestamp, a.timestamp AT TIME ZONE ${TIMEZONE}) AS local_timestamp,
+			COALESCE(a.local_timestamp, a.timestamp::timestamp) AS local_timestamp,
 			a.activity_name, a.description, a.category, a.num_sessions,
 			s.sport, s.sub_sport, s.total_distance, s.total_timer_time,
 			s.total_calories, s.total_ascent, s.total_descent,

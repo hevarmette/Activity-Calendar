@@ -28,7 +28,6 @@
 import { SUB_SPORT_OPTIONS } from "@activity-calendar/shared";
 import { Hono } from "hono";
 import { z } from "zod";
-import { TIMEZONE } from "../config.js";
 import sql, { assertPrimaryWriteSchema, resolveReadSchema, SCHEMA, UnknownSchemaError } from "../db.js";
 
 export const activitiesRoutes = new Hono();
@@ -51,7 +50,7 @@ activitiesRoutes.get("/:id", async (c) => {
 			a.description,
 			a.workout_feel AS feel,
 			a.effort,
-			COALESCE(a.local_timestamp, a.timestamp AT TIME ZONE ${TIMEZONE}) AS local_timestamp,
+			COALESCE(a.local_timestamp, a.timestamp::timestamp) AS local_timestamp,
 			a.activity_name AS name,
 			a.category
 		FROM ${sql(schema)}.activity a
@@ -207,6 +206,11 @@ const createActivitySchema = z.object({
 	subSport: z.string().optional(),
 	category: z.string().max(15).optional(),
 	localTimestamp: z.string().min(1),
+	/**
+	 * Start instant as a UTC ISO string (e.g. `new Date(localTime).toISOString()` from the
+	 * browser). Lets the server store the correct absolute time without knowing any timezone.
+	 */
+	startTimestamp: z.string().datetime().optional(),
 	duration: z.number().positive(),
 	distance: z.number().min(0).optional(),
 	workoutFeel: z.number().nullable().optional(),
@@ -273,10 +277,17 @@ activitiesRoutes.post("/", async (c) => {
 	const numLaps = laps.length;
 	const subSport = data.subSport || "generic";
 
-	// Convert local timestamp to UTC by using PostgreSQL's timezone conversion.
-	// The localTimestamp is stored as-is in local_timestamp column,
-	// and we derive the UTC timestamp via AT TIME ZONE.
+	// `localTimestamp` is the wall-clock start time the user entered and is stored as-is in
+	// the naive local_timestamp column. The absolute instant for the timestamptz columns comes
+	// from the browser (`startTimestamp`, which knows the user's real UTC offset). If a client
+	// omits it we fall back to the database session's TimeZone. No timezone is configured here.
 	const localTs = data.localTimestamp;
+	const startTz = data.startTimestamp
+		? sql`${data.startTimestamp}::timestamptz`
+		: sql`${localTs}::timestamp::timestamptz`;
+	const startTzDebug = data.startTimestamp
+		? `'${data.startTimestamp}'::timestamptz`
+		: `'${localTs}'::timestamp::timestamptz`;
 
 	// Build SQL debug strings if requested
 	const sqlStatements: string[] = [];
@@ -286,7 +297,7 @@ activitiesRoutes.post("/", async (c) => {
 		// 1. Insert activity row
 		if (wantDebug) {
 			sqlStatements.push(
-				`INSERT INTO ${SCHEMA}.activity ("timestamp", local_timestamp, activity_name, description, category, workout_feel, effort, total_timer_time, adjusted_distance, adjusted_duration, num_sessions, type, event, event_type) VALUES (('${localTs}'::timestamp AT TIME ZONE '${TIMEZONE}'), '${localTs}'::timestamp, '${data.title}', ${data.description ? `'${data.description}'` : "NULL"}, ${data.category ? `'${data.category}'` : "NULL"}, ${data.workoutFeel ?? "NULL"}, ${data.effort ?? "NULL"}, ${totalDuration}, ${totalDistance}, ${totalDuration}, 1, 'activity', 'activity', 'stop') RETURNING activity_id;`,
+				`INSERT INTO ${SCHEMA}.activity ("timestamp", local_timestamp, activity_name, description, category, workout_feel, effort, total_timer_time, adjusted_distance, adjusted_duration, num_sessions, type, event, event_type) VALUES ((${startTzDebug}), '${localTs}'::timestamp, '${data.title}', ${data.description ? `'${data.description}'` : "NULL"}, ${data.category ? `'${data.category}'` : "NULL"}, ${data.workoutFeel ?? "NULL"}, ${data.effort ?? "NULL"}, ${totalDuration}, ${totalDistance}, ${totalDuration}, 1, 'activity', 'activity', 'stop') RETURNING activity_id;`,
 			);
 		}
 		const activityRows = await tx`
@@ -306,7 +317,7 @@ activitiesRoutes.post("/", async (c) => {
 				event,
 				event_type
 			) VALUES (
-				(${localTs}::timestamp AT TIME ZONE ${TIMEZONE}),
+				(${startTz}),
 				${localTs}::timestamp,
 				${data.title},
 				${data.description ?? null},
@@ -328,7 +339,7 @@ activitiesRoutes.post("/", async (c) => {
 		// 2. Insert session row
 		if (wantDebug) {
 			sqlStatements.push(
-				`INSERT INTO ${SCHEMA}.session (activity_id, "timestamp", start_time, total_elapsed_time, total_timer_time, total_distance, sport, sub_sport, num_laps, first_lap_index, event, event_type, trigger, message_index) VALUES (${id}, ('${localTs}'::timestamp AT TIME ZONE '${TIMEZONE}'), ('${localTs}'::timestamp AT TIME ZONE '${TIMEZONE}'), ${totalDuration}, ${totalDuration}, ${totalDistance}, '${data.sport}', '${subSport}', ${numLaps}, 0, 'lap', 'stop', 'activity_end', 0);`,
+				`INSERT INTO ${SCHEMA}.session (activity_id, "timestamp", start_time, total_elapsed_time, total_timer_time, total_distance, sport, sub_sport, num_laps, first_lap_index, event, event_type, trigger, message_index) VALUES (${id}, (${startTzDebug}), (${startTzDebug}), ${totalDuration}, ${totalDuration}, ${totalDistance}, '${data.sport}', '${subSport}', ${numLaps}, 0, 'lap', 'stop', 'activity_end', 0);`,
 			);
 		}
 		await tx`
@@ -349,8 +360,8 @@ activitiesRoutes.post("/", async (c) => {
 				message_index
 			) VALUES (
 				${id},
-				(${localTs}::timestamp AT TIME ZONE ${TIMEZONE}),
-				(${localTs}::timestamp AT TIME ZONE ${TIMEZONE}),
+				(${startTz}),
+				(${startTz}),
 				${totalDuration},
 				${totalDuration},
 				${totalDistance},
@@ -373,7 +384,7 @@ activitiesRoutes.post("/", async (c) => {
 
 			if (wantDebug) {
 				sqlStatements.push(
-					`INSERT INTO ${SCHEMA}.lap (activity_id, start_time, number, total_distance, total_timer_time, intensity) VALUES (${id}, (('${localTs}'::timestamp AT TIME ZONE '${TIMEZONE}') + INTERVAL '1 second' * ${lapStartOffset}), ${i}, ${lap.distance}, ${lap.time}, ${intensity ? `'${intensity}'` : "NULL"});`,
+					`INSERT INTO ${SCHEMA}.lap (activity_id, start_time, number, total_distance, total_timer_time, intensity) VALUES (${id}, ((${startTzDebug}) + INTERVAL '1 second' * ${lapStartOffset}), ${i}, ${lap.distance}, ${lap.time}, ${intensity ? `'${intensity}'` : "NULL"});`,
 				);
 			}
 			await tx`
@@ -386,7 +397,7 @@ activitiesRoutes.post("/", async (c) => {
 					intensity
 				) VALUES (
 					${id},
-					((${localTs}::timestamp AT TIME ZONE ${TIMEZONE}) + INTERVAL '1 second' * ${lapStartOffset}),
+					((${startTz}) + INTERVAL '1 second' * ${lapStartOffset}),
 					${i},
 					${lap.distance},
 					${lap.time},

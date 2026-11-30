@@ -14,6 +14,11 @@
  * (`top:i`, `inner:i:j`, `group:i`); on drop the ids are parsed back into a
  * {@link Loc} and a single `onMoveItem(from, to)` performs the structural move.
  *
+ * Repeat groups can be nested: each group has an "Add nested repeat" button that
+ * inserts a child RepeatStep (up to MAX_REPEAT_DEPTH levels). Nested groups are
+ * edited recursively via {@link NestedRepeatEditor} (arrows, count, add/remove);
+ * drag-and-drop covers root items and the direct children of top-level groups.
+ *
  * Features:
  * - Cross-container drag-and-drop (reorder + move into/out of repeat groups)
  * - Up/Down arrow buttons as an always-available, non-drag reordering fallback
@@ -65,9 +70,247 @@ interface StepListProps {
 	onDuplicate: (index: number) => void;
 }
 
+/** Deepest repeat nesting the UI offers (a top-level group is depth 1). Matches the server limit. */
+const MAX_REPEAT_DEPTH = 4;
+
 /** Default step used when adding a step inside a repeat group. */
 function defaultInnerStep(): WorkoutStep {
 	return { durationType: "open", targetType: "open", intensity: "active" };
+}
+
+/** Default nested repeat group inserted by "Add nested repeat". */
+function defaultNestedRepeat(): RepeatStep {
+	return { repeatCount: 2, steps: [defaultInnerStep()] };
+}
+
+/** Return a copy of `items` with the element at `from` moved to `to` (no-op if out of range). */
+function moveWithin<T>(items: T[], from: number, to: number): T[] {
+	if (to < 0 || to >= items.length) return items;
+	const copy = [...items];
+	const [moved] = copy.splice(from, 1);
+	if (moved === undefined) return items;
+	copy.splice(to, 0, moved);
+	return copy;
+}
+
+/** Small up/down/remove icon buttons shared by repeat group headers. */
+function GroupArrowButton({
+	direction,
+	onClick,
+}: {
+	direction: "up" | "down";
+	onClick?: () => void;
+}) {
+	return (
+		<button
+			type="button"
+			onClick={onClick}
+			disabled={!onClick}
+			aria-label={`Move group ${direction}`}
+			title={`Move group ${direction}`}
+			className="p-1 text-gray-500 hover:text-gray-200 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+		>
+			<svg
+				aria-hidden="true"
+				width="14"
+				height="14"
+				viewBox="0 0 24 24"
+				fill="none"
+				stroke="currentColor"
+				strokeWidth="2"
+				strokeLinecap="round"
+				strokeLinejoin="round"
+			>
+				<polyline points={direction === "up" ? "18 15 12 9 6 15" : "6 9 12 15 18 9"} />
+			</svg>
+		</button>
+	);
+}
+
+/**
+ * NestedRepeatEditor — a repeat group that lives inside another repeat group.
+ * Fully recursive and controlled: every change is reported upward as a new
+ * RepeatStep via `onUpdate`. When `sortableId` is given (direct children of a
+ * top-level group) the group is registered with dnd-kit so it can be dragged
+ * within its parent; deeper groups use the arrow buttons only.
+ */
+function NestedRepeatEditor({
+	group,
+	pathKey,
+	depth,
+	sport,
+	distanceUnits,
+	onDistanceUnitChange,
+	onUpdate,
+	onRemove,
+	onMoveUp,
+	onMoveDown,
+	onDuplicate,
+	sortableId,
+}: {
+	group: RepeatStep;
+	/** Distance-unit key prefix for this group, e.g. "2-1" (top group 2, child 1). */
+	pathKey: string;
+	/** Nesting depth of this group (2 = child of a top-level group). */
+	depth: number;
+	sport: WorkoutSport;
+	distanceUnits: Record<string, DistanceUnit>;
+	onDistanceUnitChange: (key: string, unit: DistanceUnit) => void;
+	onUpdate: (updated: RepeatStep) => void;
+	onRemove: () => void;
+	onMoveUp?: () => void;
+	onMoveDown?: () => void;
+	onDuplicate: () => void;
+	sortableId?: string;
+}) {
+	const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+		id: sortableId ?? `nested-disabled:${pathKey}`,
+		disabled: !sortableId,
+	});
+	const dragStyle = sortableId
+		? { transform: CSS.Translate.toString(transform), transition, zIndex: isDragging ? 10 : undefined }
+		: undefined;
+
+	const updateChild = (j: number, updated: WorkoutStepOrRepeat) => {
+		const steps = [...group.steps];
+		steps[j] = updated;
+		onUpdate({ ...group, steps });
+	};
+	const removeChild = (j: number) => {
+		if (group.steps.length <= 1) {
+			onRemove();
+			return;
+		}
+		onUpdate({ ...group, steps: group.steps.filter((_, i) => i !== j) });
+	};
+	const duplicateChild = (j: number) => {
+		const original = group.steps[j];
+		if (!original) return;
+		const steps = [...group.steps];
+		steps.splice(j + 1, 0, structuredClone(original));
+		onUpdate({ ...group, steps });
+	};
+
+	return (
+		<div
+			ref={sortableId ? setNodeRef : undefined}
+			style={dragStyle}
+			className={`border-l-2 border-dashed border-orange-500/40 ml-4 pl-3 py-1 ${isDragging ? "opacity-50" : ""}`}
+			data-testid="nested-repeat"
+		>
+			<div className="flex items-center gap-2 py-1.5">
+				{sortableId && (
+					<button
+						type="button"
+						{...attributes}
+						{...listeners}
+						className="cursor-grab active:cursor-grabbing text-gray-600 hover:text-gray-300 shrink-0 select-none bg-transparent border-none p-0 leading-none touch-none"
+						aria-label="Drag to reorder nested group"
+						title="Drag to reorder"
+					>
+						⠿
+					</button>
+				)}
+				<span className="text-xs font-medium text-gray-300">Nested repeat ×</span>
+				<input
+					type="number"
+					value={group.repeatCount}
+					onChange={(e) => {
+						const val = Number.parseInt(e.target.value, 10);
+						if (!Number.isNaN(val) && val >= 1 && val <= 99) onUpdate({ ...group, repeatCount: val });
+					}}
+					min="1"
+					max="99"
+					aria-label="Nested repeat count"
+					className="w-12 rounded bg-gray-800 border border-gray-700 px-1.5 py-1 text-xs text-gray-200 text-center focus:outline-none focus:ring-2 focus:ring-orange-500/50"
+				/>
+				<GroupArrowButton direction="up" onClick={onMoveUp} />
+				<GroupArrowButton direction="down" onClick={onMoveDown} />
+				<button
+					type="button"
+					onClick={onDuplicate}
+					aria-label="Duplicate nested group"
+					title="Duplicate group"
+					className="p-1 text-xs text-gray-500 hover:text-gray-200 transition-colors"
+				>
+					⧉
+				</button>
+				<button
+					type="button"
+					onClick={onRemove}
+					aria-label="Remove nested repeat group"
+					className="ml-auto p-1 text-gray-500 hover:text-red-400 transition-colors"
+					title="Delete group"
+				>
+					✕
+				</button>
+			</div>
+
+			<div className="space-y-0.5">
+				{group.steps.map((child, j) => {
+					const childKey = `${pathKey}-${j}`;
+					const onMoveChildUp =
+						j > 0 ? () => onUpdate({ ...group, steps: moveWithin(group.steps, j, j - 1) }) : undefined;
+					const onMoveChildDown =
+						j < group.steps.length - 1
+							? () => onUpdate({ ...group, steps: moveWithin(group.steps, j, j + 1) })
+							: undefined;
+					if (isRepeatStep(child)) {
+						return (
+							<NestedRepeatEditor
+								key={childKey}
+								group={child}
+								pathKey={childKey}
+								depth={depth + 1}
+								sport={sport}
+								distanceUnits={distanceUnits}
+								onDistanceUnitChange={onDistanceUnitChange}
+								onUpdate={(updated) => updateChild(j, updated)}
+								onRemove={() => removeChild(j)}
+								onMoveUp={onMoveChildUp}
+								onMoveDown={onMoveChildDown}
+								onDuplicate={() => duplicateChild(j)}
+							/>
+						);
+					}
+					return (
+						<StepEditor
+							key={childKey}
+							step={child}
+							index={j + 1}
+							sport={sport}
+							distanceUnit={distanceUnits[childKey] ?? "mi"}
+							onDistanceUnitChange={(unit) => onDistanceUnitChange(childKey, unit)}
+							onChange={(updated) => updateChild(j, updated)}
+							onRemove={() => removeChild(j)}
+							onMoveUp={onMoveChildUp}
+							onMoveDown={onMoveChildDown}
+							onDuplicate={() => duplicateChild(j)}
+						/>
+					);
+				})}
+			</div>
+
+			<div className="mt-1 ml-6 flex gap-1">
+				<button
+					type="button"
+					onClick={() => onUpdate({ ...group, steps: [...group.steps, defaultInnerStep()] })}
+					className="px-2 py-1 text-xs text-gray-500 hover:text-gray-300 hover:bg-gray-800 rounded transition-colors"
+				>
+					+ Add Step to Group
+				</button>
+				{depth < MAX_REPEAT_DEPTH && (
+					<button
+						type="button"
+						onClick={() => onUpdate({ ...group, steps: [...group.steps, defaultNestedRepeat()] })}
+						className="px-2 py-1 text-xs text-gray-500 hover:text-gray-300 hover:bg-gray-800 rounded transition-colors"
+					>
+						+ Add Nested Repeat
+					</button>
+				)}
+			</div>
+		</div>
+	);
 }
 
 /**
@@ -177,7 +420,7 @@ function RepeatGroupEditor({
 	);
 
 	const handleInnerStepChange = useCallback(
-		(innerIndex: number, updated: WorkoutStep) => {
+		(innerIndex: number, updated: WorkoutStepOrRepeat) => {
 			const newSteps = [...group.steps];
 			newSteps[innerIndex] = updated;
 			onUpdate({ ...group, steps: newSteps });
@@ -201,7 +444,7 @@ function RepeatGroupEditor({
 		(innerIndex: number) => {
 			const newSteps = [...group.steps];
 			const original = group.steps[innerIndex];
-			if (original) newSteps.splice(innerIndex + 1, 0, { ...original });
+			if (original) newSteps.splice(innerIndex + 1, 0, structuredClone(original));
 			onUpdate({ ...group, steps: newSteps });
 		},
 		[group, onUpdate],
@@ -209,6 +452,10 @@ function RepeatGroupEditor({
 
 	const handleAddInnerStep = useCallback(() => {
 		onUpdate({ ...group, steps: [...group.steps, defaultInnerStep()] });
+	}, [group, onUpdate]);
+
+	const handleAddNestedRepeat = useCallback(() => {
+		onUpdate({ ...group, steps: [...group.steps, defaultNestedRepeat()] });
 	}, [group, onUpdate]);
 
 	const innerIds = group.steps.map((_, j) => innerId(index, j));
@@ -334,49 +581,79 @@ function RepeatGroupEditor({
 			    drop onto the group even when it is empty-ish. */}
 			<div ref={setDroppableRef} className="space-y-0.5 min-h-[8px]">
 				<SortableContext items={innerIds} strategy={verticalListSortingStrategy}>
-					{group.steps.map((innerStep, innerIdx) => (
-						<SortableStep
-							key={innerId(index, innerIdx)}
-							id={innerId(index, innerIdx)}
-							step={innerStep}
-							index={innerIdx + 1}
-							sport={sport}
-							distanceUnit={distanceUnits[`${index}-${innerIdx}`] ?? "mi"}
-							onDistanceUnitChange={(unit) => onDistanceUnitChange(`${index}-${innerIdx}`, unit)}
-							onChange={(updated) => handleInnerStepChange(innerIdx, updated)}
-							onRemove={() => handleInnerStepRemove(innerIdx)}
-							onMoveUp={
-								innerIdx > 0
-									? () =>
-											onMoveItem(
-												{ kind: "group", group: index, index: innerIdx },
-												{ kind: "group", group: index, index: innerIdx - 1 },
-											)
-									: undefined
-							}
-							onMoveDown={
-								innerIdx < group.steps.length - 1
-									? () =>
-											onMoveItem(
-												{ kind: "group", group: index, index: innerIdx },
-												{ kind: "group", group: index, index: innerIdx + 1 },
-											)
-									: undefined
-							}
-							onDuplicate={() => handleInnerDuplicate(innerIdx)}
-						/>
-					))}
+					{group.steps.map((innerStep, innerIdx) => {
+						const moveUp =
+							innerIdx > 0
+								? () =>
+										onMoveItem(
+											{ kind: "group", group: index, index: innerIdx },
+											{ kind: "group", group: index, index: innerIdx - 1 },
+										)
+								: undefined;
+						const moveDown =
+							innerIdx < group.steps.length - 1
+								? () =>
+										onMoveItem(
+											{ kind: "group", group: index, index: innerIdx },
+											{ kind: "group", group: index, index: innerIdx + 1 },
+										)
+								: undefined;
+						if (isRepeatStep(innerStep)) {
+							return (
+								<NestedRepeatEditor
+									key={innerId(index, innerIdx)}
+									sortableId={innerId(index, innerIdx)}
+									group={innerStep}
+									pathKey={`${index}-${innerIdx}`}
+									depth={2}
+									sport={sport}
+									distanceUnits={distanceUnits}
+									onDistanceUnitChange={onDistanceUnitChange}
+									onUpdate={(updated) => handleInnerStepChange(innerIdx, updated)}
+									onRemove={() => handleInnerStepRemove(innerIdx)}
+									onMoveUp={moveUp}
+									onMoveDown={moveDown}
+									onDuplicate={() => handleInnerDuplicate(innerIdx)}
+								/>
+							);
+						}
+						return (
+							<SortableStep
+								key={innerId(index, innerIdx)}
+								id={innerId(index, innerIdx)}
+								step={innerStep}
+								index={innerIdx + 1}
+								sport={sport}
+								distanceUnit={distanceUnits[`${index}-${innerIdx}`] ?? "mi"}
+								onDistanceUnitChange={(unit) => onDistanceUnitChange(`${index}-${innerIdx}`, unit)}
+								onChange={(updated) => handleInnerStepChange(innerIdx, updated)}
+								onRemove={() => handleInnerStepRemove(innerIdx)}
+								onMoveUp={moveUp}
+								onMoveDown={moveDown}
+								onDuplicate={() => handleInnerDuplicate(innerIdx)}
+							/>
+						);
+					})}
 				</SortableContext>
 			</div>
 
-			{/* Add step to group */}
-			<button
-				type="button"
-				onClick={handleAddInnerStep}
-				className="mt-1 ml-6 px-2 py-1 text-xs text-gray-500 hover:text-gray-300 hover:bg-gray-800 rounded transition-colors"
-			>
-				+ Add Step to Group
-			</button>
+			{/* Add step / nested repeat to group */}
+			<div className="mt-1 ml-6 flex gap-1">
+				<button
+					type="button"
+					onClick={handleAddInnerStep}
+					className="px-2 py-1 text-xs text-gray-500 hover:text-gray-300 hover:bg-gray-800 rounded transition-colors"
+				>
+					+ Add Step to Group
+				</button>
+				<button
+					type="button"
+					onClick={handleAddNestedRepeat}
+					className="px-2 py-1 text-xs text-gray-500 hover:text-gray-300 hover:bg-gray-800 rounded transition-colors"
+				>
+					+ Add Nested Repeat
+				</button>
+			</div>
 		</div>
 	);
 }

@@ -120,9 +120,7 @@ export function WorkoutDialog({ workoutId, scheduledDate, open, onClose }: Props
 				return (
 					<div key={idx} className="ml-2 border-l border-gray-700 pl-3 my-1">
 						<p className="text-xs font-medium text-gray-400 mb-1">Repeat ×{step.repeatCount}</p>
-						{step.steps.map((inner, iIdx) => (
-							<StepRow key={iIdx} step={inner} sport={sport} />
-						))}
+						{renderSteps(step.steps)}
 					</div>
 				);
 			}

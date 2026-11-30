@@ -1,5 +1,4 @@
 import { Hono } from "hono";
-import { TIMEZONE } from "../config.js";
 import sql, { resolveReadSchema, UnknownSchemaError } from "../db.js";
 
 export const calendarRoutes = new Hono();
@@ -20,7 +19,7 @@ calendarRoutes.get("/", async (c) => {
 	const rows = await sql`
 		SELECT
 			a.activity_id,
-			COALESCE(a.local_timestamp, a.timestamp AT TIME ZONE ${TIMEZONE}) AS activity_date,
+			COALESCE(a.local_timestamp, a.timestamp::timestamp) AS activity_date,
 			a.activity_name,
 			a.num_sessions,
 			STRING_AGG(s.sport, ',' ORDER BY s.start_time) AS sport
