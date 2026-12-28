@@ -60,112 +60,68 @@ flowchart LR
 - [ ] **Create a Neon Launch project** in a US region close to Cloud Run (e.g., Neon `aws-us-east-1` paired with Cloud Run `us-east1` or `us-east4`) to minimize round-trip query latency.
   - Set Neon compute autoscaling minimum to `0.25 CU` and **scale-to-zero** to `5 minutes`.
   - Keep **Instant Restore / History (PITR)** retention short (e.g., `1 day`) to keep `$0.20/GB-month` history charges minimal.
-- [ ] **Export GCP deployment variables in `~/.zshrc_local`** (sourced by `~/.zshrc`, so all subsequent CLI commands work across terminal sessions; `SERVICE_NAME` is whatever name you choose for your Cloud Run service):
-  ```zsh
-  export GCP_PROJECT_ID="<your-gcp-project-id>"
-  export GCP_REGION="us-east1"   # pair with Neon aws-us-east-1
-  export SERVICE_NAME="activity-calendar"
-  export IMAGE_URI="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/apps/${SERVICE_NAME}:latest"
-  ```
-- [ ] **Create a Google Cloud (GCP) project**, link your billing account, and enable the required APIs via CLI (assuming the variables above are exported in `~/.zshrc_local`):
+- [ ] **Configure all deployment variables in `~/Github/Fitness-File-Parser/.env`** (see `~/Github/Fitness-File-Parser/.env.example`). Every CLI command in this plan reads from that single `.env` file so you can copy, paste, and press Enter without editing commands inline:
+  - `DB_UI_LOCAL`, `DATABASE_URL` (Neon direct admin URL), `CALENDAR_APP_DATABASE_URL` (Neon `calendar_app` URL)
+  - `SCHEMA`, `COMPARE_SCHEMAS` (empty `""` if none), `CALENDAR_APP_PASSWORD`, `FIT_PARSER_PASSWORD`
+  - `GCP_PROJECT_ID`, `GCP_REGION`, `BILLING_ACCOUNT_ID`, `SERVICE_NAME`, `IMAGE_URI`
+  - `APP_DOMAIN` (`calendar.yourdomain.com`), `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, `CF_ACCESS_ALLOWED_EMAIL` *(obtained when creating the Cloudflare Zero Trust Access app in Section 6.1)*
+- [ ] **Create a Google Cloud (GCP) project**, link your billing account, and enable the required APIs via CLI:
   ```bash
+  set -a && source ~/Github/Fitness-File-Parser/.env && set +a
   gcloud auth login
-
-  # Create project (skip if already created) and select it
   gcloud projects create "$GCP_PROJECT_ID" --name="Activity Calendar"
   gcloud config set project "$GCP_PROJECT_ID"
-
-  # List billing accounts and link one to the project
-  gcloud billing accounts list
-  export BILLING_ACCOUNT_ID="<your-billing-account-id>"
   gcloud billing projects link "$GCP_PROJECT_ID" --billing-account="$BILLING_ACCOUNT_ID"
-
-  # Enable Cloud Run, Artifact Registry, and Secret Manager APIs
-  gcloud services enable \
-    run.googleapis.com \
-    artifactregistry.googleapis.com \
-    secretmanager.googleapis.com
+  gcloud services enable run.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com
   ```
+  *(Skip `gcloud projects create` / `gcloud billing projects link` if your project is already created and linked.)*
 
 ---
 
-## 3. Phase 1: Database Provisioning, Least-Privilege Roles & Migration
+## 3. Phase 1: Database Migration, Extensions, Indexes & Least-Privilege Roles
 
-### 3.1 Extensions & Missing Foreign-Key Indexes (Automated via `migrations/` & `schema_garmin_data.sql`)
+### 3.1 Migrate Existing Data (`pg_dump` → `pg_restore` into Neon)
 
-All extension, FK index, and role setup SQL now lives in `~/Github/Fitness-File-Parser/migrations/` (`001_extensions.sql`, `002_fk_indexes.sql`, `003_roles_and_grants.sql`) and `~/Github/Fitness-File-Parser/schema_garmin_data.sql`, orchestrated by `~/Github/Fitness-File-Parser/run_migrations.py`:
+*(Skip this step and pass `--init-schema` in Step 3.2 if you are starting from a completely empty Neon database with no existing data to migrate.)*
 
-- **Fresh schema from scratch:**
+In `~/Github/Fitness-File-Parser/.env`, set `DB_UI_LOCAL` to your local Postgres connection string and `DATABASE_URL` to Neon's **direct (non-`-pooler`)** admin connection string (`garmin_data_owner` with `?sslmode=require`), then run:
+
+- [ ] **Dump local Postgres & restore into Neon:**
   ```bash
   cd ~/Github/Fitness-File-Parser
-  # Set DATABASE_URL (direct Neon URL) or DB_UI_LOCAL in .env, plus SCHEMA, COMPARE_SCHEMAS,
-  # CALENDAR_APP_PASSWORD, and FIT_PARSER_PASSWORD, then run:
-  python3 run_migrations.py --init-schema
+  set -a && source .env && set +a
+
+  # 1. Dump from local Postgres (custom format compresses well for 1+ GB of trackpoints)
+  pg_dump -Fc -d "$DB_UI_LOCAL" -f /tmp/activity_calendar.dump
+
+  # 2. Restore into Neon (direct endpoint)
+  pg_restore --no-owner --no-privileges -d "$DATABASE_URL" /tmp/activity_calendar.dump
   ```
-  *(Or directly with `psql`: `PGOPTIONS="-c search_path=<schema>,public" psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema_garmin_data.sql`.)*
-- **Existing / migrated database (after `pg_restore`):**
-  ```bash
-  cd ~/Github/Fitness-File-Parser
-  python3 run_migrations.py --dry-run
-  python3 run_migrations.py
-  ```
+  *(Note: If an older `pg_restore` / `libpq` complains about `channel_binding=require`, omit `&channel_binding=require` from `pg_restore` while keeping `sslmode=require` — Python `psycopg` used by `run_migrations.py` supports it either way.)*
 
-1. **Enable `pg_trgm`** (`migrations/001_extensions.sql`, required by `typescript/apps/server/src/routes/search.ts`, `typescript/apps/server/src/routes/similar.ts`, and `typescript/apps/server/src/lib/activity-data.ts`):
-   ```sql
-   CREATE EXTENSION IF NOT EXISTS pg_trgm;
-   ```
-2. **Add missing FK indexes** (currently absent in `~/Github/Fitness-File-Parser/schema_garmin_data.sql`; PostgreSQL does not auto-index foreign keys). Run for your primary schema and every student schema:
-   ```sql
-   -- Repeat replacing <schema> with your primary schema and each student schema
-   CREATE INDEX IF NOT EXISTS idx_<schema>_record_activity_ts ON <schema>.record (activity_id, "timestamp");
-   CREATE INDEX IF NOT EXISTS idx_<schema>_lap_activity ON <schema>.lap (activity_id);
-   CREATE INDEX IF NOT EXISTS idx_<schema>_session_activity ON <schema>.session (activity_id);
-   CREATE INDEX IF NOT EXISTS idx_<schema>_event_activity ON <schema>.event (activity_id);
-   CREATE INDEX IF NOT EXISTS idx_<schema>_length_activity ON <schema>.length (activity_id);
-   CREATE INDEX IF NOT EXISTS idx_<schema>_file_id_activity ON <schema>.file_id (activity_id);
-   ```
-   *(Adding these reduces sequential scans on large `record` tables, speeding up Activity Details loads and cutting Neon CU-hour consumption.)*
+### 3.2 Apply Extensions, FK Indexes & Least-Privilege Roles (`run_migrations.py`)
 
-### 3.2 Least-Privilege Postgres Roles (Hardening the Schema Switcher)
+All extension (`pg_trgm`), missing FK index, and least-privilege role setup (`calendar_app` read/write on primary schema + read-only on `COMPARE_SCHEMAS`, and `fit_parser` for ingestion) is automated by `~/Github/Fitness-File-Parser/run_migrations.py` using `migrations/001_extensions.sql`, `migrations/002_fk_indexes.sql`, and `migrations/003_roles_and_grants.sql` (plus `schema_garmin_data.sql` when `--init-schema` is passed). `run_migrations.py` automatically prefers `DATABASE_URL` over `DB_UI_LOCAL`.
 
-The global schema switcher (`typescript/apps/server/src/db.ts` + `typescript/apps/client/src/context/ActiveSchemaContext.tsx`) already validates against an allowlist (`DB_COMPARE_SCHEMAS`), escapes identifiers via `sql(schema)`, blocks cross-schema writes via `assertPrimaryWriteSchema`, and avoids schema enumeration. To enforce read-only student access at the database layer as well:
+- [ ] Ensure `SCHEMA`, optional `COMPARE_SCHEMAS`, `CALENDAR_APP_PASSWORD`, and `FIT_PARSER_PASSWORD` are set in `~/Github/Fitness-File-Parser/.env`.
+- [ ] Preview and run the migrations:
+  - **After `pg_restore` (existing/migrated data):**
+    ```bash
+    cd ~/Github/Fitness-File-Parser
+    .venv/bin/python run_migrations.py --dry-run
+    .venv/bin/python run_migrations.py
+    ```
+  - **Fresh empty database (no `pg_restore`):**
+    ```bash
+    cd ~/Github/Fitness-File-Parser
+    .venv/bin/python run_migrations.py --init-schema --dry-run
+    .venv/bin/python run_migrations.py --init-schema
+    ```
+- [ ] Confirm `run_migrations.py` finishes with `[OK] All migration and permission verification checks passed.` (verifies `pg_trgm`, all 6 FK indexes per schema, `calendar_app` RW on primary + `SELECT`-only on comparison schemas, and `fit_parser` ingestion privileges).
+- [ ] Remove `/tmp/activity_calendar.dump` once verified, and optionally switch `DATABASE_URL` in `~/Github/Fitness-File-Parser/.env` from `garmin_data_owner` to the least-privilege `fit_parser` role for day-to-day `.fit` imports.
 
-- [ ] **Create `calendar_app` role** (used by Cloud Run):
-  ```sql
-  CREATE ROLE calendar_app WITH LOGIN PASSWORD '<strong-random-password>';
+### 3.3 Schedule Off-Platform Backups
 
-  -- Primary schema: full read/write + sequence usage
-  GRANT USAGE ON SCHEMA <primary_schema> TO calendar_app;
-  GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA <primary_schema> TO calendar_app;
-  GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA <primary_schema> TO calendar_app;
-  ALTER DEFAULT PRIVILEGES IN SCHEMA <primary_schema>
-      GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO calendar_app;
-  ALTER DEFAULT PRIVILEGES IN SCHEMA <primary_schema>
-      GRANT USAGE, SELECT ON SEQUENCES TO calendar_app;
-
-  -- Student schemas (repeat per schema in DB_COMPARE_SCHEMAS): strictly read-only
-  GRANT USAGE ON SCHEMA <student_schema> TO calendar_app;
-  GRANT SELECT ON ALL TABLES IN SCHEMA <student_schema> TO calendar_app;
-  ALTER DEFAULT PRIVILEGES IN SCHEMA <student_schema>
-      GRANT SELECT ON TABLES TO calendar_app;
-  ```
-- [ ] **Create `fit_parser` role** (used by `Fitness-File-Parser`):
-  ```sql
-  CREATE ROLE fit_parser WITH LOGIN PASSWORD '<strong-random-password>';
-  -- Grant USAGE, SELECT, INSERT (and UPDATE if needed) + sequence USAGE on target schemas
-  ```
-
-### 3.3 Data Migration & Off-Platform Backups
-
-- [ ] **Dump local Postgres** (custom format compresses well for 1+ GB of trackpoints):
-  ```bash
-  pg_dump -Fc -h localhost -U <local_user> -d <local_db> -f activity_calendar.dump
-  ```
-- [ ] **Restore into Neon** using Neon's **direct (non-pooled)** endpoint with `sslmode=require`:
-  ```bash
-  pg_restore --no-owner --no-privileges -d "<NEON_DIRECT_ADMIN_URL>" activity_calendar.dump
-  ```
-- [ ] **Verify** row counts per schema, `pg_trgm` extension, FK indexes, and `calendar_app` permissions (confirm `INSERT`/`UPDATE` fails on a student schema).
 - [ ] **Schedule automated backups:** Add a monthly/weekly `pg_dump -Fc` (via GitHub Actions cron or local cron) encrypted and uploaded to a private **Cloudflare R2** bucket.
 
 ---
@@ -226,102 +182,75 @@ Because Cloud Run exposes a default `*.run.app` URL that bypasses Cloudflare DNS
 
 ---
 
-## 6. Phase 4: Cloud Run Deployment & Cloudflare Access Setup
+## 6. Phase 4: Cloudflare Zero Trust Access, Cloud Run Deployment & DNS
 
-### 6.1 Build & Deploy to Google Cloud Run (CLI)
+### 6.1 Create Cloudflare Zero Trust Access Application (Get `CF_ACCESS_*` Variables)
 
-> Assumes `GCP_PROJECT_ID`, `GCP_REGION`, `SERVICE_NAME`, and `IMAGE_URI` are already exported in `~/.zshrc_local` (see Phase 0).
+Do this first so `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, and `CF_ACCESS_ALLOWED_EMAIL` are ready in `~/Github/Fitness-File-Parser/.env` before creating GCP secrets:
+
+- [ ] In the **Cloudflare Zero Trust** dashboard (`one.dash.cloudflare.com`), find your **Team domain** under **Settings → Custom Pages** (`<your-team>.cloudflareaccess.com`) and set `CF_ACCESS_TEAM_DOMAIN` in `~/Github/Fitness-File-Parser/.env`.
+- [ ] Under **Access → Applications → Add an application → Self-hosted**, set the application domain to your `APP_DOMAIN` (`calendar.yourdomain.com`) and add an **Allow** policy restricted to `Emails: <your-login-email>` (set `CF_ACCESS_ALLOWED_EMAIL` in `.env` to match) using your preferred IdP (Google, GitHub, Passkey, or One-Time PIN).
+- [ ] Copy the generated **Application Audience (AUD) Tag** from the application's **Overview** tab into `CF_ACCESS_AUD` in `~/Github/Fitness-File-Parser/.env`.
+
+### 6.2 Build, Push & Deploy to Google Cloud Run (CLI)
+
+> Every command below loads `~/Github/Fitness-File-Parser/.env` so you can copy/paste and run directly.
 
 1. **Create an Artifact Registry repository** and configure Docker auth:
    ```bash
-   gcloud artifacts repositories create apps \
-     --repository-format=docker \
-     --location="$GCP_REGION" \
-     --description="Activity Calendar container images"
-
+   set -a && source ~/Github/Fitness-File-Parser/.env && set +a
+   gcloud artifacts repositories create apps --repository-format=docker --location="$GCP_REGION" --description="Activity Calendar container images"
    gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev"
    ```
 
-2. **Store secrets in GCP Secret Manager** (and grant the Cloud Run runtime service account `secretmanager.secretAccessor`):
+2. **Store secrets in GCP Secret Manager** and grant the Cloud Run runtime service account `secretmanager.secretAccessor`:
    ```bash
-   # Create each secret without trailing newlines (printf %s)
-   printf %s "postgresql://calendar_app:<password>@<neon-host>/<db>?sslmode=require" | \
-     gcloud secrets create DATABASE_URL --data-file=-
-   printf %s "<primary_schema>" | \
-     gcloud secrets create DB_SCHEMA --data-file=-
-   printf %s "<student_schema_1>,<student_schema_2>" | \
-     gcloud secrets create DB_COMPARE_SCHEMAS --data-file=-
-   printf %s "<your-team>.cloudflareaccess.com" | \
-     gcloud secrets create CF_ACCESS_TEAM_DOMAIN --data-file=-
-   printf %s "<application-audience-tag>" | \
-     gcloud secrets create CF_ACCESS_AUD --data-file=-
-   printf %s "<your-login-email>" | \
-     gcloud secrets create CF_ACCESS_ALLOWED_EMAIL --data-file=-
+   set -a && source ~/Github/Fitness-File-Parser/.env && set +a
+   printf %s "$CALENDAR_APP_DATABASE_URL" | gcloud secrets create DATABASE_URL --data-file=-
+   printf %s "$SCHEMA" | gcloud secrets create DB_SCHEMA --data-file=-
+   printf %s "$COMPARE_SCHEMAS" | gcloud secrets create DB_COMPARE_SCHEMAS --data-file=-
+   printf %s "$CF_ACCESS_TEAM_DOMAIN" | gcloud secrets create CF_ACCESS_TEAM_DOMAIN --data-file=-
+   printf %s "$CF_ACCESS_AUD" | gcloud secrets create CF_ACCESS_AUD --data-file=-
+   printf %s "$CF_ACCESS_ALLOWED_EMAIL" | gcloud secrets create CF_ACCESS_ALLOWED_EMAIL --data-file=-
 
-   # Grant the default Compute Engine service account used by Cloud Run access to read secrets
    PROJECT_NUMBER="$(gcloud projects describe "$GCP_PROJECT_ID" --format='value(projectNumber)')"
    RUN_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
    for SECRET in DATABASE_URL DB_SCHEMA DB_COMPARE_SCHEMAS CF_ACCESS_TEAM_DOMAIN CF_ACCESS_AUD CF_ACCESS_ALLOWED_EMAIL; do
-     gcloud secrets add-iam-policy-binding "$SECRET" \
-       --member="serviceAccount:${RUN_SA}" \
-       --role="roles/secretmanager.secretAccessor"
+     gcloud secrets add-iam-policy-binding "$SECRET" --member="serviceAccount:${RUN_SA}" --role="roles/secretmanager.secretAccessor"
    done
    ```
-   *(Tip: to update any secret later—such as `CF_ACCESS_AUD` after creating the Cloudflare Access app—run `printf %s "<new-value>" | gcloud secrets versions add <SECRET_NAME> --data-file=-`.)*
 
 3. **Build & push `typescript/Dockerfile` and deploy to Cloud Run**:
    ```bash
+   set -a && source ~/Github/Fitness-File-Parser/.env && set +a
    cd ~/Github/Activity-Calendar/typescript
    docker build -t "$IMAGE_URI" .
    docker push "$IMAGE_URI"
-
-   gcloud run deploy "$SERVICE_NAME" \
-     --image="$IMAGE_URI" \
-     --region="$GCP_REGION" \
-     --platform=managed \
-     --allow-unauthenticated \
-     --min-instances=0 \
-     --max-instances=2 \
-     --memory=512Mi \
-     --cpu=1 \
-     --port=3000 \
-     --set-env-vars="NODE_ENV=production,CLIENT_ORIGIN=https://calendar.yourdomain.com,ELEVATION_CACHE_DIR=/tmp/elevation-cache" \
-     --set-secrets="DATABASE_URL=DATABASE_URL:latest,DB_SCHEMA=DB_SCHEMA:latest,DB_COMPARE_SCHEMAS=DB_COMPARE_SCHEMAS:latest,CF_ACCESS_TEAM_DOMAIN=CF_ACCESS_TEAM_DOMAIN:latest,CF_ACCESS_AUD=CF_ACCESS_AUD:latest,CF_ACCESS_ALLOWED_EMAIL=CF_ACCESS_ALLOWED_EMAIL:latest"
+   gcloud run deploy "$SERVICE_NAME" --image="$IMAGE_URI" --region="$GCP_REGION" --platform=managed --allow-unauthenticated --min-instances=0 --max-instances=2 --memory=512Mi --cpu=1 --port=3000 --set-env-vars="NODE_ENV=production,CLIENT_ORIGIN=https://${APP_DOMAIN},ELEVATION_CACHE_DIR=/tmp/elevation-cache" --set-secrets="DATABASE_URL=DATABASE_URL:latest,DB_SCHEMA=DB_SCHEMA:latest,DB_COMPARE_SCHEMAS=DB_COMPARE_SCHEMAS:latest,CF_ACCESS_TEAM_DOMAIN=CF_ACCESS_TEAM_DOMAIN:latest,CF_ACCESS_AUD=CF_ACCESS_AUD:latest,CF_ACCESS_ALLOWED_EMAIL=CF_ACCESS_ALLOWED_EMAIL:latest"
    ```
    *(Note: `--allow-unauthenticated` only disables Google IAM auth at the load balancer so Cloudflare can reach Cloud Run; all `/api/*` routes are protected by the Cloudflare Access JWT middleware. Increase `--memory=1Gi` if large ZIP `.fit` exports need more memory.)*
 
-### 6.2 Custom Domain & Cloudflare Zero Trust Access
+### 6.3 Map Custom Domain in Cloud Run & Cloudflare DNS
 
-- [ ] **Map `calendar.yourdomain.com` to the Cloud Run service** (leaving the root domain `yourdomain.com` hello-world Cloudflare Worker untouched):
+- [ ] **Map `APP_DOMAIN` (`calendar.yourdomain.com`) to the Cloud Run service** (leaving the root domain hello-world Cloudflare Worker untouched):
   ```bash
-  # Verify domain ownership if not already verified in GCP, then map the subdomain:
-  gcloud beta run domain-mappings create \
-    --service="$SERVICE_NAME" \
-    --domain="calendar.yourdomain.com" \
-    --region="$GCP_REGION"
-
-  # Inspect the DNS records Cloud Run expects you to add in Cloudflare:
-  gcloud beta run domain-mappings describe \
-    --domain="calendar.yourdomain.com" \
-    --region="$GCP_REGION"
+  set -a && source ~/Github/Fitness-File-Parser/.env && set +a
+  gcloud beta run domain-mappings create --service="$SERVICE_NAME" --domain="$APP_DOMAIN" --region="$GCP_REGION"
+  gcloud beta run domain-mappings describe --domain="$APP_DOMAIN" --region="$GCP_REGION"
   ```
-  - **DNS/TLS provisioning tip:** Add the CNAME/A/AAAA records in Cloudflare with **DNS-only (gray cloud)** while Google Cloud Run issues its managed TLS certificate, then switch the record to **Proxied (orange cloud)** with Cloudflare SSL/TLS mode set to **Full (Strict)**.
-- [ ] **Create a Cloudflare Zero Trust Access Self-Hosted Application** for `calendar.yourdomain.com`:
-  - Configure an Allow policy restricted to `Emails: <your-email>` using your preferred IdP (Google, GitHub, Passkey, or One-Time PIN).
-  - Copy the generated **Application Audience (AUD) Tag** and update the `CF_ACCESS_AUD` secret (then redeploy or create a new revision so Cloud Run picks up `:latest`):
-    ```bash
-    printf %s "<application-audience-tag>" | gcloud secrets versions add CF_ACCESS_AUD --data-file=-
-    gcloud run services update "$SERVICE_NAME" --region="$GCP_REGION"
-    ```
+- [ ] **Add the DNS record in Cloudflare** (Cloudflare Dashboard → your domain → **DNS → Records → Add record**) using the CNAME/A/AAAA values printed by `domain-mappings describe`:
+  - Keep it **DNS-only (gray cloud)** while Google Cloud Run issues its managed TLS certificate, then switch it to **Proxied (orange cloud)** with Cloudflare **SSL/TLS** mode set to **Full (Strict)**.
 
-### 6.3 Deployment Verification Checklist
+### 6.4 Deployment Verification Checklist
 
 - [ ] Verify raw Cloud Run origin auth & health via CLI:
   ```bash
+  set -a && source ~/Github/Fitness-File-Parser/.env && set +a
   RUN_URL="$(gcloud run services describe "$SERVICE_NAME" --region="$GCP_REGION" --format='value(status.url)')"
-  curl -i "${RUN_URL}/health"        # Expect: 200 {"status":"ok"}
-  curl -i "${RUN_URL}/api/calendar"  # Expect: 401 {"error":"Unauthorized"}
+  curl -i "${RUN_URL}/health"
+  curl -i "${RUN_URL}/api/calendar"
   ```
+  *(Expect `200 {"status":"ok"}` on `/health` and `401 {"error":"Unauthorized"}` on `/api/calendar`.)*
 - [ ] Open `https://calendar.yourdomain.com` in a private/incognito browser → blocked by Cloudflare Access login screen.
 - [ ] Log in through Cloudflare Access → verify Calendar, Activity Details (maps, charts, **SRTM elevation correction**), Search (`pg_trgm` fuzzy search), Activity Comparison, Workout Builder, and `.fit` export.
 - [ ] Switch to a student schema via the header schema switcher → verify read routes succeed and write/edit controls stay disabled (and direct `PATCH`/`POST` with `?schema=<student>` returns `400`).
