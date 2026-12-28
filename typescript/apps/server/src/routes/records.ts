@@ -1,65 +1,29 @@
 import { Hono } from "hono";
-import { execSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import sql, { resolveReadSchema, UnknownSchemaError } from "../db.js";
+import { getElevationBatch, readActivityElevationCache, writeActivityElevationCache } from "../lib/elevation.js";
 
 export const recordsRoutes = new Hono();
 
 const METERS_TO_FEET = 3.28084;
-const CACHE_DIR = join(import.meta.dirname ?? ".", ".elevation-cache");
-const HELPER_SCRIPT = join(import.meta.dirname ?? ".", "..", "..", "elevation_helper.py");
 
-// ─── Elevation Cache ─────────────────────────────────────────────────────────
+// ─── SRTM3 Elevation Correction ──────────────────────────────────────────────
 
 /**
- * On-disk cache path for an activity's corrected elevations.
+ * Fetches corrected elevation data using the async TypeScript SRTM3 helper.
  *
- * The filename is prefixed with the resolved schema so activity ids that
- * collide across schemas (Feature #6 cross-schema reads) get independent cache
- * entries and one schema's cached elevation can't mask another's.
- */
-function getCachePath(schema: string, activityId: number): string {
-	return join(CACHE_DIR, `${schema}__${activityId}.json`);
-}
-
-function readCache(schema: string, activityId: number): (number | null)[] | null {
-	const path = getCachePath(schema, activityId);
-	if (!existsSync(path)) return null;
-	try {
-		return JSON.parse(readFileSync(path, "utf-8"));
-	} catch {
-		return null;
-	}
-}
-
-function writeCache(schema: string, activityId: number, elevations: (number | null)[]): void {
-	if (!existsSync(CACHE_DIR)) mkdirSync(CACHE_DIR, { recursive: true });
-	writeFileSync(getCachePath(schema, activityId), JSON.stringify(elevations));
-}
-
-// ─── pyhigh Elevation via subprocess ─────────────────────────────────────────
-
-/**
- * Fetches corrected elevation data using pyhigh via a Python subprocess.
- *
- * From the original Streamlit db.py:
- * "Getting elevation data from 3rd party package because the garmin data is bad"
- *
- * pyhigh uses locally-cached SRTM .hgt files (downloaded on first use from
+ * Uses locally-cached SRTM .hgt files (downloaded on first use from
  * ArduPilot). After initial download, lookups are entirely local and fast.
  * Values are returned in meters and converted to feet here.
  *
- * If the subprocess fails (Python not available, pyhigh not installed),
- * falls back to raw altitude from the FIT file.
+ * If tile download or parsing fails, falls back to raw altitude from the FIT file.
  *
  * @param schema - Resolved read schema, used to namespace the on-disk cache.
  * @param activityId - Activity whose records are being corrected.
  * @param records - Ordered record rows carrying latitude/longitude/altitude.
  */
-function fetchElevationsPyhigh(schema: string, activityId: number, records: any[]): (number | null)[] {
+async function fetchElevations(schema: string, activityId: number, records: any[]): Promise<(number | null)[]> {
 	// Check cache first
-	const cached = readCache(schema, activityId);
+	const cached = await readActivityElevationCache(schema, activityId);
 	if (cached && cached.length === records.length) return cached;
 
 	// Filter to records with valid coordinates
@@ -77,16 +41,7 @@ function fetchElevationsPyhigh(schema: string, activityId: number, records: any[
 	}
 
 	try {
-		const input = JSON.stringify(coordsWithIndex.map((c) => [c.lat, c.lon]));
-
-		const result = execSync(`python3 "${HELPER_SCRIPT}"`, {
-			input,
-			encoding: "utf-8",
-			timeout: 30_000, // 30 second timeout
-			maxBuffer: 10 * 1024 * 1024, // 10MB buffer for large activities
-		});
-
-		const elevationsMeters: number[] = JSON.parse(result.trim());
+		const elevationsMeters = await getElevationBatch(coordsWithIndex.map((c) => [c.lat, c.lon] as const));
 
 		// Build full elevation array (feet) with nulls for records without coords
 		const elevations: (number | null)[] = new Array(records.length).fill(null);
@@ -103,11 +58,11 @@ function fetchElevationsPyhigh(schema: string, activityId: number, records: any[
 		}
 
 		// Cache the result
-		writeCache(schema, activityId, elevations as number[]);
-		return elevations as number[];
+		await writeActivityElevationCache(schema, activityId, elevations);
+		return elevations;
 	} catch (err) {
 		console.warn(
-			`pyhigh elevation fetch failed for activity ${activityId}: ${err instanceof Error ? err.message : String(err)}. Using raw altitude.`
+			`SRTM elevation fetch failed for activity ${activityId}: ${err instanceof Error ? err.message : String(err)}. Using raw altitude.`,
 		);
 		// Fallback to raw altitude from the FIT file
 		return records.map((r: any) => (r.altitude != null ? r.altitude * METERS_TO_FEET : null));
@@ -215,7 +170,7 @@ recordsRoutes.get("/:activityId", async (c) => {
 		`,
 	]);
 
-	const elevations = fetchElevationsPyhigh(schema, activityId, rows as any[]);
+	const elevations = await fetchElevations(schema, activityId, rows as any[]);
 	const elapsedTimes = computeElapsedTimes(rows as any[], events as any[]);
 
 	const result = (rows as any[]).map((r, i) => ({

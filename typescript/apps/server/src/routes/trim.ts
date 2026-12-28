@@ -1,5 +1,3 @@
-import { existsSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
 /**
  * Trim route — destructively trim records off the ends of an activity.
  *
@@ -36,6 +34,7 @@ import type { TrimActivityPayload, TrimActivityResponse } from "@activity-calend
 import { Hono } from "hono";
 import { z } from "zod";
 import sql, { assertPrimaryWriteSchema, SCHEMA, UnknownSchemaError } from "../db.js";
+import { invalidateActivityElevationCache } from "../lib/elevation.js";
 import {
 	ascentDescent,
 	buildPauseIntervals,
@@ -45,20 +44,6 @@ import {
 } from "../lib/record-aggregates.js";
 
 export const trimRoutes = new Hono();
-
-/**
- * On-disk elevation cache directory. Must match the convention in
- * `routes/records.ts` (`CACHE_DIR/${schema}__${activityId}.json`) so the trim
- * invalidates the same cached corrected-altitudes the records route writes.
- * The private helpers there are not exported, so the tiny path logic is
- * replicated here rather than imported.
- */
-const CACHE_DIR = join(import.meta.dirname ?? ".", ".elevation-cache");
-
-/** Elevation cache file path for an activity, matching records.ts. */
-function cachePath(schema: string, activityId: number): string {
-	return join(CACHE_DIR, `${schema}__${activityId}.json`);
-}
 
 /** An ISO-8601 timestamp string that `Date.parse` accepts. */
 const isoTimestamp = z
@@ -297,11 +282,10 @@ trimRoutes.post("/:id/trim", async (c) => {
 	});
 
 	// Invalidate the on-disk elevation cache (record count/positions changed).
-	const elevCache = cachePath(SCHEMA, activityId);
-	if (existsSync(elevCache)) unlinkSync(elevCache);
+	await invalidateActivityElevationCache(SCHEMA, activityId);
 
 	let sqlString: string | null = null;
-	if (body.debugSql === true) {
+	if (body.debugSql === true && process.env.NODE_ENV !== "production") {
 		const lapDeleteSql =
 			removedLapNumbers.length > 0
 				? `DELETE FROM ${SCHEMA}.lap WHERE activity_id = ${activityId} AND number IN (${removedLapNumbers.join(", ")}); `

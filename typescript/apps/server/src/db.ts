@@ -1,13 +1,44 @@
 import postgres from "postgres";
 
-const sql = postgres({
-	host: process.env.DB_HOST || "localhost",
-	port: Number(process.env.DB_PORT) || 5432,
-	database: process.env.DB_NAME || "postgres",
-	username: process.env.DB_USER || "postgres",
-	password: process.env.DB_PASSWORD || "",
-	max: 10,
+export type SslOption = false | "require";
+
+/**
+ * Determine whether the Postgres client should require TLS.
+ *
+ * - `DB_SSL=false` explicitly disables TLS.
+ * - `DB_SSL=require` or `DB_SSL=true` explicitly requires TLS.
+ * - `NODE_ENV=production` requires TLS by default.
+ * - A `DATABASE_URL` pointing to a non-local host requires TLS by default.
+ */
+export function resolveSslOption(databaseUrl?: string): SslOption {
+	const dbSsl = process.env.DB_SSL?.trim().toLowerCase();
+	if (dbSsl === "false") return false;
+	if (dbSsl === "require" || dbSsl === "true") return "require";
+	if (process.env.NODE_ENV === "production") return "require";
+
+	if (databaseUrl) {
+		try {
+			const hostname = new URL(databaseUrl).hostname.toLowerCase();
+			if (hostname && hostname !== "localhost" && hostname !== "127.0.0.1" && hostname !== "::1") {
+				return "require";
+			}
+		} catch {
+			return "require";
+		}
+	}
+
+	return false;
+}
+
+const databaseUrl = process.env.DATABASE_URL?.trim() || undefined;
+const poolMax = Number(process.env.DB_POOL_MAX) || 5;
+const sslOption = resolveSslOption(databaseUrl);
+
+const sharedOptions = {
+	max: poolMax,
 	idle_timeout: 20,
+	connect_timeout: 15,
+	ssl: sslOption,
 	types: {
 		// `timestamp without time zone` (activity.local_timestamp) is wall-clock time. Return it as a
 		// timezone-less ISO string instead of a Date, which would be interpreted in the Node
@@ -20,9 +51,25 @@ const sql = postgres({
 		},
 	},
 	transform: {
-	  column: { from: postgres.toCamel },
+		column: { from: postgres.toCamel },
 	},
-});
+};
+
+const sql = databaseUrl
+	? postgres(databaseUrl, sharedOptions)
+	: postgres({
+			host: process.env.DB_HOST || "localhost",
+			port: Number(process.env.DB_PORT) || 5432,
+			database: process.env.DB_NAME || "postgres",
+			username: process.env.DB_USER || "postgres",
+			password: process.env.DB_PASSWORD || "",
+			...sharedOptions,
+		});
+
+/** Gracefully close all Postgres pool connections during server shutdown. */
+export async function closeDb(): Promise<void> {
+	await sql.end({ timeout: 5 });
+}
 
 export const SCHEMA = process.env.DB_SCHEMA || "public";
 

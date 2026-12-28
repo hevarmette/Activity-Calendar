@@ -1,4 +1,4 @@
-FROM oven/bun:1.2 AS base
+FROM oven/bun:1.3 AS base
 WORKDIR /app
 
 # Install deps
@@ -18,7 +18,7 @@ COPY tsconfig.json biome.json ./
 RUN cd apps/client && bunx vite build
 
 # Production image
-FROM oven/bun:1.2-slim
+FROM oven/bun:1.3-slim
 WORKDIR /app
 
 COPY --from=base /app/packages/shared packages/shared
@@ -29,7 +29,9 @@ COPY --from=base /app/package.json ./
 
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV ELEVATION_CACHE_DIR=/tmp/elevation-cache
 EXPOSE 3000
 
+USER bun
 WORKDIR /app/apps/server
 CMD ["bun", "run", "src/index.ts"]

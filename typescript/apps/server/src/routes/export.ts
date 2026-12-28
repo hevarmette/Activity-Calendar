@@ -73,6 +73,10 @@ exportRoutes.get("/:id/export", async (c) => {
 			},
 		});
 	} catch (err) {
+		console.error("Single activity FIT export failed:", err);
+		if (process.env.NODE_ENV === "production") {
+			return c.json({ error: "FIT encoding failed" }, 500);
+		}
 		const message = err instanceof Error ? err.message : "Unknown encoding error";
 		return c.json({ error: "FIT encoding failed", details: message }, 500);
 	}
@@ -166,6 +170,10 @@ exportRoutes.post("/", async (c) => {
 		// If every activity failed to encode, surface an error instead of a
 		// zip containing only the manifest.
 		if (encodedCount === 0) {
+			console.error("Bulk FIT export failed for all activities:", errors);
+			if (process.env.NODE_ENV === "production") {
+				return c.json({ error: "FIT encoding failed for all activities" }, 500);
+			}
 			return c.json({ error: "FIT encoding failed for all activities", details: errors }, 500);
 		}
 
@@ -181,6 +189,10 @@ exportRoutes.post("/", async (c) => {
 			},
 		});
 	} catch (err) {
+		console.error("Bulk FIT export failed:", err);
+		if (process.env.NODE_ENV === "production") {
+			return c.json({ error: "Export failed" }, 500);
+		}
 		const message = err instanceof Error ? err.message : "Unknown export error";
 		return c.json({ error: "Export failed", details: message }, 500);
 	}

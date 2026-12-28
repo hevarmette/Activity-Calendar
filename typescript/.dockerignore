@@ -1,6 +1,12 @@
 **/node_modules
 **/dist
 **/.env
+**/.elevation-cache
+**/.elevation-cache-srtm
+**/__pycache__
+**/*.tsbuildinfo
+**/__tests__
+**/*.test.ts
 .git
 .kiro
 tests

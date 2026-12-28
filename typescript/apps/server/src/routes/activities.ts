@@ -188,7 +188,7 @@ activitiesRoutes.patch("/:id", async (c) => {
 		sqlString = `UPDATE ${SCHEMA}.activity SET ${updates.map((col, i) => `${col} = ${JSON.stringify(values[i])}`).join(", ")} WHERE activity_id = ${id};`;
 	}
 
-	return c.json({ success: true, sql: sqlString });
+	return c.json({ success: true, sql: process.env.NODE_ENV === "production" ? null : sqlString });
 });
 
 // --- Manual activity creation ---
@@ -291,7 +291,7 @@ activitiesRoutes.post("/", async (c) => {
 
 	// Build SQL debug strings if requested
 	const sqlStatements: string[] = [];
-	const wantDebug = data.debugSql === true;
+	const wantDebug = data.debugSql === true && process.env.NODE_ENV !== "production";
 
 	const activityId = await sql.begin(async (tx) => {
 		// 1. Insert activity row

@@ -122,5 +122,5 @@ sessionsRoutes.patch("/update/:sessionId", async (c) => {
 		`adjusted_duration = (SELECT COALESCE(SUM(total_timer_time), 0) FROM ${SCHEMA}.session WHERE activity_id = ${activityId}) ` +
 		`WHERE activity_id = ${activityId};`;
 
-	return c.json({ success: true, sql: sqlString });
+	return c.json({ success: true, sql: process.env.NODE_ENV === "production" ? null : sqlString });
 });

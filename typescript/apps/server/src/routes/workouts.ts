@@ -342,6 +342,10 @@ workoutsRoutes.post("/generate", async (c) => {
 			},
 		});
 	} catch (err) {
+		console.error("Ad-hoc workout FIT encoding failed:", err);
+		if (process.env.NODE_ENV === "production") {
+			return c.json({ error: "FIT encoding failed" }, 500);
+		}
 		const message = err instanceof Error ? err.message : "Unknown encoding error";
 		return c.json({ error: "FIT encoding failed", details: message }, 500);
 	}
@@ -571,6 +575,10 @@ workoutsRoutes.post("/:id/generate", async (c) => {
 			},
 		});
 	} catch (err) {
+		console.error("Saved workout FIT encoding failed:", err);
+		if (process.env.NODE_ENV === "production") {
+			return c.json({ error: "FIT encoding failed" }, 500);
+		}
 		const message = err instanceof Error ? err.message : "Unknown encoding error";
 		return c.json({ error: "FIT encoding failed", details: message }, 500);
 	}
