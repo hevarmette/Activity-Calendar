@@ -158,7 +158,7 @@ Because Cloud Run exposes a default `*.run.app` URL that bypasses Cloudflare DNS
   - When `NODE_ENV === "production"` (or `CF_ACCESS_AUD` is configured):
     - Reads `Cf-Access-Jwt-Assertion` header (returns `401` if missing).
     - Verifies RS256 signature against `https://${CF_ACCESS_TEAM_DOMAIN}/cdn-cgi/access/certs` (caches JWKS in memory, with key-rotation refresh).
-    - Verifies `aud` matches `CF_ACCESS_AUD`, token is not expired, and `email` matches `CF_ACCESS_ALLOWED_EMAIL`.
+    - Verifies `aud` matches `CF_ACCESS_AUD`, token is not expired, and (if `CF_ACCESS_ALLOWED_EMAIL` is set) `email` matches `CF_ACCESS_ALLOWED_EMAIL`. Leave `CF_ACCESS_ALLOWED_EMAIL` unset to manage allowed users solely in Cloudflare Access.
   - When `NODE_ENV !== "production"` and `CF_ACCESS_AUD` is unset, skips JWT check so local `bun run dev` works seamlessly.
 
 ### 4.4 Production Hygiene & Schema Switcher Notes

@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import sql, { assertPrimaryWriteSchema, resolveReadSchema, SCHEMA, UnknownSchemaError } from "../db.js";
+import sql, { assertPrimaryWriteSchema, getPrimarySchema, resolveReadSchema, UnknownSchemaError } from "../db.js";
 
 export const lapsRoutes = new Hono();
 
@@ -74,8 +74,9 @@ lapsRoutes.patch("/update/:lapId", async (c) => {
 
 	if (Object.keys(colMap).length === 0) return c.json({ success: true });
 
+	const schema = getPrimarySchema();
 	await sql`
-		UPDATE ${sql(SCHEMA)}.lap
+		UPDATE ${sql(schema)}.lap
 		SET ${sql(colMap)}
 		WHERE lap_id = ${lapId}
 	`;

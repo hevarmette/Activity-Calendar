@@ -4,6 +4,7 @@ import { cors } from "hono/cors";
 import { ZodError } from "zod";
 import { closeDb } from "./db.js";
 import { createCfAccessMiddleware } from "./middleware/cf-access.js";
+import { createUserSchemaMiddleware } from "./middleware/user-schema.js";
 import { activitiesRoutes } from "./routes/activities.js";
 import { autoLapsRoutes } from "./routes/auto-laps.js";
 import { calendarRoutes } from "./routes/calendar.js";
@@ -43,6 +44,7 @@ app.use(
 );
 
 app.use("/api/*", createCfAccessMiddleware());
+app.use("/api/*", createUserSchemaMiddleware());
 
 app.onError((err, c) => {
 	if (err instanceof ZodError) {

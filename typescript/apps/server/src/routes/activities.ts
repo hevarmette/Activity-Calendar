@@ -28,7 +28,7 @@
 import { SUB_SPORT_OPTIONS } from "@activity-calendar/shared";
 import { Hono } from "hono";
 import { z } from "zod";
-import sql, { assertPrimaryWriteSchema, resolveReadSchema, SCHEMA, UnknownSchemaError } from "../db.js";
+import sql, { assertPrimaryWriteSchema, getPrimarySchema, resolveReadSchema, UnknownSchemaError } from "../db.js";
 
 export const activitiesRoutes = new Hono();
 
@@ -80,6 +80,7 @@ activitiesRoutes.patch("/:id", async (c) => {
 			return c.json({ error: `Writes are only allowed on the primary schema (got '${err.schemaName}')` }, 400);
 		throw err;
 	}
+	const schema = getPrimarySchema();
 	const id = Number(c.req.param("id"));
 	const body = activityUpdateSchema.parse(await c.req.json());
 
@@ -87,7 +88,7 @@ activitiesRoutes.patch("/:id", async (c) => {
 	// decides the source of truth for distance/duration (see route doc block).
 	const countRows = await sql<{ n: number }[]>`
 		SELECT COUNT(*)::int AS n
-		FROM ${sql(SCHEMA)}.session
+		FROM ${sql(schema)}.session
 		WHERE activity_id = ${id}
 	`;
 	const isMultisport = (countRows[0]?.n ?? 0) > 1;
@@ -162,12 +163,12 @@ activitiesRoutes.patch("/:id", async (c) => {
 
 		await sql.begin(async (tx) => {
 			await tx`
-				UPDATE ${sql(SCHEMA)}.activity
+				UPDATE ${sql(schema)}.activity
 				SET ${tx(setClause)}
 				WHERE activity_id = ${id}
 			`;
 			await tx`
-				UPDATE ${sql(SCHEMA)}.session
+				UPDATE ${sql(schema)}.session
 				SET ${tx(sessionCols)}
 				WHERE activity_id = ${id}
 			`;
@@ -177,15 +178,15 @@ activitiesRoutes.patch("/:id", async (c) => {
 			.map(([col, val]) => `${col} = ${JSON.stringify(val)}`)
 			.join(", ");
 		sqlString =
-			`UPDATE ${SCHEMA}.activity SET ${updates.map((col, i) => `${col} = ${JSON.stringify(values[i])}`).join(", ")} WHERE activity_id = ${id}; ` +
-			`UPDATE ${SCHEMA}.session SET ${sessionSet} WHERE activity_id = ${id};`;
+			`UPDATE ${schema}.activity SET ${updates.map((col, i) => `${col} = ${JSON.stringify(values[i])}`).join(", ")} WHERE activity_id = ${id}; ` +
+			`UPDATE ${schema}.session SET ${sessionSet} WHERE activity_id = ${id};`;
 	} else {
 		await sql`
-			UPDATE ${sql(SCHEMA)}.activity
+			UPDATE ${sql(schema)}.activity
 			SET ${sql(setClause)}
 			WHERE activity_id = ${id}
 		`;
-		sqlString = `UPDATE ${SCHEMA}.activity SET ${updates.map((col, i) => `${col} = ${JSON.stringify(values[i])}`).join(", ")} WHERE activity_id = ${id};`;
+		sqlString = `UPDATE ${schema}.activity SET ${updates.map((col, i) => `${col} = ${JSON.stringify(values[i])}`).join(", ")} WHERE activity_id = ${id};`;
 	}
 
 	return c.json({ success: true, sql: process.env.NODE_ENV === "production" ? null : sqlString });
@@ -290,6 +291,7 @@ activitiesRoutes.post("/", async (c) => {
 		: `'${localTs}'::timestamp::timestamptz`;
 
 	// Build SQL debug strings if requested
+	const schema = getPrimarySchema();
 	const sqlStatements: string[] = [];
 	const wantDebug = data.debugSql === true && process.env.NODE_ENV !== "production";
 
@@ -297,11 +299,11 @@ activitiesRoutes.post("/", async (c) => {
 		// 1. Insert activity row
 		if (wantDebug) {
 			sqlStatements.push(
-				`INSERT INTO ${SCHEMA}.activity ("timestamp", local_timestamp, activity_name, description, category, workout_feel, effort, total_timer_time, adjusted_distance, adjusted_duration, num_sessions, type, event, event_type) VALUES ((${startTzDebug}), '${localTs}'::timestamp, '${data.title}', ${data.description ? `'${data.description}'` : "NULL"}, ${data.category ? `'${data.category}'` : "NULL"}, ${data.workoutFeel ?? "NULL"}, ${data.effort ?? "NULL"}, ${totalDuration}, ${totalDistance}, ${totalDuration}, 1, 'activity', 'activity', 'stop') RETURNING activity_id;`,
+				`INSERT INTO ${schema}.activity ("timestamp", local_timestamp, activity_name, description, category, workout_feel, effort, total_timer_time, adjusted_distance, adjusted_duration, num_sessions, type, event, event_type) VALUES ((${startTzDebug}), '${localTs}'::timestamp, '${data.title}', ${data.description ? `'${data.description}'` : "NULL"}, ${data.category ? `'${data.category}'` : "NULL"}, ${data.workoutFeel ?? "NULL"}, ${data.effort ?? "NULL"}, ${totalDuration}, ${totalDistance}, ${totalDuration}, 1, 'activity', 'activity', 'stop') RETURNING activity_id;`,
 			);
 		}
 		const activityRows = await tx`
-			INSERT INTO ${sql(SCHEMA)}.activity (
+			INSERT INTO ${sql(schema)}.activity (
 				"timestamp",
 				local_timestamp,
 				activity_name,
@@ -339,11 +341,11 @@ activitiesRoutes.post("/", async (c) => {
 		// 2. Insert session row
 		if (wantDebug) {
 			sqlStatements.push(
-				`INSERT INTO ${SCHEMA}.session (activity_id, "timestamp", start_time, total_elapsed_time, total_timer_time, total_distance, sport, sub_sport, num_laps, first_lap_index, event, event_type, trigger, message_index) VALUES (${id}, (${startTzDebug}), (${startTzDebug}), ${totalDuration}, ${totalDuration}, ${totalDistance}, '${data.sport}', '${subSport}', ${numLaps}, 0, 'lap', 'stop', 'activity_end', 0);`,
+				`INSERT INTO ${schema}.session (activity_id, "timestamp", start_time, total_elapsed_time, total_timer_time, total_distance, sport, sub_sport, num_laps, first_lap_index, event, event_type, trigger, message_index) VALUES (${id}, (${startTzDebug}), (${startTzDebug}), ${totalDuration}, ${totalDuration}, ${totalDistance}, '${data.sport}', '${subSport}', ${numLaps}, 0, 'lap', 'stop', 'activity_end', 0);`,
 			);
 		}
 		await tx`
-			INSERT INTO ${sql(SCHEMA)}.session (
+			INSERT INTO ${sql(schema)}.session (
 				activity_id,
 				"timestamp",
 				start_time,
@@ -384,11 +386,11 @@ activitiesRoutes.post("/", async (c) => {
 
 			if (wantDebug) {
 				sqlStatements.push(
-					`INSERT INTO ${SCHEMA}.lap (activity_id, start_time, number, total_distance, total_timer_time, intensity) VALUES (${id}, ((${startTzDebug}) + INTERVAL '1 second' * ${lapStartOffset}), ${i}, ${lap.distance}, ${lap.time}, ${intensity ? `'${intensity}'` : "NULL"});`,
+					`INSERT INTO ${schema}.lap (activity_id, start_time, number, total_distance, total_timer_time, intensity) VALUES (${id}, ((${startTzDebug}) + INTERVAL '1 second' * ${lapStartOffset}), ${i}, ${lap.distance}, ${lap.time}, ${intensity ? `'${intensity}'` : "NULL"});`,
 				);
 			}
 			await tx`
-				INSERT INTO ${sql(SCHEMA)}.lap (
+				INSERT INTO ${sql(schema)}.lap (
 					activity_id,
 					start_time,
 					number,

@@ -56,7 +56,7 @@ import {
 import { Encoder, Profile } from "@garmin/fitsdk";
 import { Hono } from "hono";
 import { z } from "zod";
-import sql, { resolveReadSchema, SCHEMA, UnknownSchemaError } from "../db.js";
+import sql, { assertPrimaryWriteSchema, getPrimarySchema, resolveReadSchema, UnknownSchemaError } from "../db.js";
 
 export const workoutsRoutes = new Hono();
 
@@ -380,9 +380,14 @@ workoutsRoutes.get("/", async (c) => {
 
 // 3. POST / — Save a new workout
 workoutsRoutes.post("/", async (c) => {
-	const reqSchema = c.req.query("schema");
-	if (reqSchema !== undefined && reqSchema !== "" && reqSchema !== SCHEMA)
-		return c.json({ error: `Writes are only allowed on the primary schema (got '${reqSchema}')` }, 400);
+	try {
+		assertPrimaryWriteSchema(c.req.query("schema"));
+	} catch (err) {
+		if (err instanceof UnknownSchemaError)
+			return c.json({ error: `Writes are only allowed on the primary schema (got '${err.schemaName}')` }, 400);
+		throw err;
+	}
+	const schema = getPrimarySchema();
 	const body = await c.req.json();
 
 	const result = workoutDefinitionSchema.safeParse(body);
@@ -396,7 +401,7 @@ workoutsRoutes.post("/", async (c) => {
 	}
 
 	const rows = await sql`
-		INSERT INTO ${sql(SCHEMA)}.workout (name, sport, description, definition, scheduled_date)
+		INSERT INTO ${sql(schema)}.workout (name, sport, description, definition, scheduled_date)
 		VALUES (${workout.name}, ${workout.sport}, ${workout.description ?? null}, ${JSON.stringify(workout.steps)}, ${workout.scheduledDate ?? null})
 		RETURNING workout_id
 	`;
@@ -442,9 +447,14 @@ workoutsRoutes.get("/:id", async (c) => {
 
 // 5. PUT /:id — Update a workout
 workoutsRoutes.put("/:id", async (c) => {
-	const reqSchema = c.req.query("schema");
-	if (reqSchema !== undefined && reqSchema !== "" && reqSchema !== SCHEMA)
-		return c.json({ error: `Writes are only allowed on the primary schema (got '${reqSchema}')` }, 400);
+	try {
+		assertPrimaryWriteSchema(c.req.query("schema"));
+	} catch (err) {
+		if (err instanceof UnknownSchemaError)
+			return c.json({ error: `Writes are only allowed on the primary schema (got '${err.schemaName}')` }, 400);
+		throw err;
+	}
+	const schema = getPrimarySchema();
 	const id = Number(c.req.param("id"));
 	const body = await c.req.json();
 
@@ -459,7 +469,7 @@ workoutsRoutes.put("/:id", async (c) => {
 	}
 
 	const rows = await sql`
-		UPDATE ${sql(SCHEMA)}.workout
+		UPDATE ${sql(schema)}.workout
 		SET name = ${workout.name},
 			sport = ${workout.sport},
 			description = ${workout.description ?? null},
@@ -483,9 +493,14 @@ const scheduleSchema = z.object({
 });
 
 workoutsRoutes.patch("/:id/schedule", async (c) => {
-	const reqSchema = c.req.query("schema");
-	if (reqSchema !== undefined && reqSchema !== "" && reqSchema !== SCHEMA)
-		return c.json({ error: `Writes are only allowed on the primary schema (got '${reqSchema}')` }, 400);
+	try {
+		assertPrimaryWriteSchema(c.req.query("schema"));
+	} catch (err) {
+		if (err instanceof UnknownSchemaError)
+			return c.json({ error: `Writes are only allowed on the primary schema (got '${err.schemaName}')` }, 400);
+		throw err;
+	}
+	const schema = getPrimarySchema();
 	const id = Number(c.req.param("id"));
 	const body = await c.req.json();
 
@@ -497,7 +512,7 @@ workoutsRoutes.patch("/:id/schedule", async (c) => {
 	const { scheduledDate } = result.data;
 
 	const rows = await sql`
-		UPDATE ${sql(SCHEMA)}.workout
+		UPDATE ${sql(schema)}.workout
 		SET scheduled_date = ${scheduledDate},
 			updated_at = NOW()
 		WHERE workout_id = ${id}
@@ -513,13 +528,18 @@ workoutsRoutes.patch("/:id/schedule", async (c) => {
 
 // 7. DELETE /:id — Delete a workout
 workoutsRoutes.delete("/:id", async (c) => {
-	const reqSchema = c.req.query("schema");
-	if (reqSchema !== undefined && reqSchema !== "" && reqSchema !== SCHEMA)
-		return c.json({ error: `Writes are only allowed on the primary schema (got '${reqSchema}')` }, 400);
+	try {
+		assertPrimaryWriteSchema(c.req.query("schema"));
+	} catch (err) {
+		if (err instanceof UnknownSchemaError)
+			return c.json({ error: `Writes are only allowed on the primary schema (got '${err.schemaName}')` }, 400);
+		throw err;
+	}
+	const schema = getPrimarySchema();
 	const id = Number(c.req.param("id"));
 
 	await sql`
-		DELETE FROM ${sql(SCHEMA)}.workout
+		DELETE FROM ${sql(schema)}.workout
 		WHERE workout_id = ${id}
 	`;
 

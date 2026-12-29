@@ -117,6 +117,33 @@ describe("createCfAccessMiddleware", () => {
 		expect(res.status).toBe(200);
 	});
 
+	test("accepts any valid JWT email when allowedEmails is empty", async () => {
+		const key = await generateRsaKeyPair("kid-1");
+		const token = await signJwt(
+			{ alg: "RS256", kid: "kid-1" },
+			{
+				aud: AUD,
+				iss: `https://${TEAM_DOMAIN}`,
+				exp: NOW + 300,
+				email: "someone-else@example.com",
+			},
+			key.privateKey,
+		);
+		const app = buildTestApp({
+			isProduction: true,
+			teamDomain: TEAM_DOMAIN,
+			aud: AUD,
+			allowedEmails: [],
+			fetchFn: async () => new Response(JSON.stringify({ keys: [key.publicJwk] }), { status: 200 }),
+			nowSeconds: () => NOW,
+		});
+
+		const res = await app.request("/api/ping", {
+			headers: { "Cf-Access-Jwt-Assertion": token },
+		});
+		expect(res.status).toBe(200);
+	});
+
 	test("accepts valid JWT with array aud", async () => {
 		const key = await generateRsaKeyPair("kid-1");
 		const token = await signJwt(

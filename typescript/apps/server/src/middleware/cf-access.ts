@@ -138,7 +138,7 @@ export function createCfAccessMiddleware(options: CfAccessOptions = {}): Middlew
 			return;
 		}
 
-		if (!teamDomain || !expectedAud || allowedEmails.length === 0) {
+		if (!teamDomain || !expectedAud) {
 			console.error("Cloudflare Access middleware enabled with incomplete configuration");
 			return c.json({ error: "Authentication is not configured" }, 503);
 		}
@@ -212,10 +212,11 @@ export function createCfAccessMiddleware(options: CfAccessOptions = {}): Middlew
 		if (!email) {
 			return c.json({ error: "Unauthorized" }, 401);
 		}
-		if (!allowedEmails.includes(email)) {
+		if (allowedEmails.length > 0 && !allowedEmails.includes(email)) {
 			return c.json({ error: "Forbidden" }, 403);
 		}
 
+		c.set("userEmail", email);
 		await next();
 	};
 }

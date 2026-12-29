@@ -19,7 +19,7 @@
 import type { SessionUpdatePayload } from "@activity-calendar/shared";
 import { Hono } from "hono";
 import { z } from "zod";
-import sql, { assertPrimaryWriteSchema, resolveReadSchema, SCHEMA, UnknownSchemaError } from "../db.js";
+import sql, { assertPrimaryWriteSchema, getPrimarySchema, resolveReadSchema, UnknownSchemaError } from "../db.js";
 
 export const sessionsRoutes = new Hono();
 
@@ -79,10 +79,11 @@ sessionsRoutes.patch("/update/:sessionId", async (c) => {
 	// No updatable fields provided — mirror the activities PATCH no-op behavior.
 	if (Object.keys(colMap).length === 0) return c.json({ success: true, sql: null });
 
+	const schema = getPrimarySchema();
 	const activityId = await sql.begin(async (tx) => {
 		// a. Update the session row, capturing its parent activity_id.
 		const updated = await tx`
-			UPDATE ${sql(SCHEMA)}.session
+			UPDATE ${sql(schema)}.session
 			SET ${tx(colMap)}
 			WHERE session_id = ${sessionId}
 			RETURNING activity_id
@@ -93,16 +94,16 @@ sessionsRoutes.patch("/update/:sessionId", async (c) => {
 
 		// b. Re-derive the parent activity totals from the SUM of its sessions.
 		await tx`
-			UPDATE ${sql(SCHEMA)}.activity
+			UPDATE ${sql(schema)}.activity
 			SET
 				adjusted_distance = (
 					SELECT COALESCE(SUM(total_distance), 0)
-					FROM ${sql(SCHEMA)}.session
+					FROM ${sql(schema)}.session
 					WHERE activity_id = ${parentId}
 				),
 				adjusted_duration = (
 					SELECT COALESCE(SUM(total_timer_time), 0)
-					FROM ${sql(SCHEMA)}.session
+					FROM ${sql(schema)}.session
 					WHERE activity_id = ${parentId}
 				)
 			WHERE activity_id = ${parentId}
@@ -116,10 +117,10 @@ sessionsRoutes.patch("/update/:sessionId", async (c) => {
 		.map(([col, val]) => `${col} = ${JSON.stringify(val)}`)
 		.join(", ");
 	const sqlString =
-		`UPDATE ${SCHEMA}.session SET ${setClause} WHERE session_id = ${sessionId}; ` +
-		`UPDATE ${SCHEMA}.activity SET ` +
-		`adjusted_distance = (SELECT COALESCE(SUM(total_distance), 0) FROM ${SCHEMA}.session WHERE activity_id = ${activityId}), ` +
-		`adjusted_duration = (SELECT COALESCE(SUM(total_timer_time), 0) FROM ${SCHEMA}.session WHERE activity_id = ${activityId}) ` +
+		`UPDATE ${schema}.session SET ${setClause} WHERE session_id = ${sessionId}; ` +
+		`UPDATE ${schema}.activity SET ` +
+		`adjusted_distance = (SELECT COALESCE(SUM(total_distance), 0) FROM ${schema}.session WHERE activity_id = ${activityId}), ` +
+		`adjusted_duration = (SELECT COALESCE(SUM(total_timer_time), 0) FROM ${schema}.session WHERE activity_id = ${activityId}) ` +
 		`WHERE activity_id = ${activityId};`;
 
 	return c.json({ success: true, sql: process.env.NODE_ENV === "production" ? null : sqlString });

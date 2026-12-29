@@ -13,7 +13,7 @@
  *     table (WHERE activity_id = ANY(...)) grouped in JS, avoiding N+1.
  */
 
-import sql, { SCHEMA } from "../db.js";
+import sql, { getPrimarySchema } from "../db.js";
 import type {
 	ActivityFitInput,
 	ActivityRow,
@@ -51,7 +51,7 @@ const LENGTH_COLS = sql`
  *   responsibility (see `resolveReadSchema` at the route layer).
  */
 export async function fetchActivityFitInput(activityId: number, schema?: string): Promise<ActivityFitInput | null> {
-	const s = schema ?? SCHEMA;
+	const s = schema ?? getPrimarySchema();
 	const [activityRows, sessions, laps, records, events, lengths] = await Promise.all([
 		sql<ActivityRow[]>`SELECT ${ACTIVITY_COLS} FROM ${sql(s)}.activity WHERE activity_id = ${activityId} LIMIT 1`,
 		sql<
@@ -89,7 +89,7 @@ export async function fetchActivityFitInput(activityId: number, schema?: string)
 export async function fetchActivityFitInputs(ids: number[], schema?: string): Promise<ActivityFitInput[]> {
 	if (ids.length === 0) return [];
 
-	const s = schema ?? SCHEMA;
+	const s = schema ?? getPrimarySchema();
 	const [activityRows, sessionRows, lapRows, recordRows, eventRows, lengthRows] = await Promise.all([
 		sql<ActivityRow[]>`SELECT ${ACTIVITY_COLS} FROM ${sql(s)}.activity WHERE activity_id = ANY(${ids})`,
 		sql<
@@ -182,7 +182,7 @@ export async function resolveExportIds(
 	},
 	schema?: string,
 ): Promise<number[]> {
-	const s = schema ?? SCHEMA;
+	const s = schema ?? getPrimarySchema();
 	const q = filters.q?.trim() || "";
 	const titleSearch = filters.titleSearch?.trim() || "";
 	const descriptionSearch = filters.descriptionSearch?.trim() || "";

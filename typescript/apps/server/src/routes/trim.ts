@@ -33,7 +33,7 @@
 import type { TrimActivityPayload, TrimActivityResponse } from "@activity-calendar/shared";
 import { Hono } from "hono";
 import { z } from "zod";
-import sql, { assertPrimaryWriteSchema, SCHEMA, UnknownSchemaError } from "../db.js";
+import sql, { assertPrimaryWriteSchema, getPrimarySchema, UnknownSchemaError } from "../db.js";
 import { invalidateActivityElevationCache } from "../lib/elevation.js";
 import {
 	ascentDescent,
@@ -78,6 +78,7 @@ trimRoutes.post("/:id/trim", async (c) => {
 		throw err;
 	}
 
+	const schema = getPrimarySchema();
 	const activityId = Number(c.req.param("id"));
 
 	const parsed = trimSchema.safeParse(await c.req.json());
@@ -91,7 +92,7 @@ trimRoutes.post("/:id/trim", async (c) => {
 		{ sessionId: number; avgPower: number | null; enhancedAvgSpeed: number | null; avgSpeed: number | null }[]
 	>`
 		SELECT session_id, avg_power, enhanced_avg_speed, avg_speed
-		FROM ${sql(SCHEMA)}.session
+		FROM ${sql(schema)}.session
 		WHERE activity_id = ${activityId}
 		ORDER BY start_time ASC
 	`;
@@ -109,7 +110,7 @@ trimRoutes.post("/:id/trim", async (c) => {
 	// Swim lengths are out of phase-1 scope.
 	const lengthRows = await sql<{ n: number }[]>`
 		SELECT COUNT(*)::int AS n
-		FROM ${sql(SCHEMA)}.length
+		FROM ${sql(schema)}.length
 		WHERE activity_id = ${activityId}
 	`;
 	if ((lengthRows[0]?.n ?? 0) > 0) {
@@ -134,13 +135,13 @@ trimRoutes.post("/:id/trim", async (c) => {
 		>`
 			SELECT record_id, "timestamp", distance, altitude, heart_rate,
 				enhanced_speed, cadence, lap, latitude, longitude
-			FROM ${sql(SCHEMA)}.record
+			FROM ${sql(schema)}.record
 			WHERE activity_id = ${activityId}
 			ORDER BY "timestamp" ASC
 		`,
 		sql<{ timestamp: string; event: string; eventType: string }[]>`
 			SELECT "timestamp", event, event_type
-			FROM ${sql(SCHEMA)}.event
+			FROM ${sql(schema)}.event
 			WHERE activity_id = ${activityId} AND event = 'timer'
 			ORDER BY "timestamp" ASC
 		`,
@@ -216,7 +217,7 @@ trimRoutes.post("/:id/trim", async (c) => {
 	const removedRecords = await sql.begin(async (tx) => {
 		// a. Delete out-of-window records.
 		const deleted = await tx<{ recordId: number }[]>`
-			DELETE FROM ${sql(SCHEMA)}.record
+			DELETE FROM ${sql(schema)}.record
 			WHERE activity_id = ${activityId}
 				AND ("timestamp" < ${keepStartIso} OR "timestamp" > ${keepEndIso})
 			RETURNING record_id
@@ -225,7 +226,7 @@ trimRoutes.post("/:id/trim", async (c) => {
 		// b. Delete timer events outside the window (drops any orphaned trailing
 		//    stop_all with no matching start, since it falls past keepEnd).
 		await tx`
-			DELETE FROM ${sql(SCHEMA)}.event
+			DELETE FROM ${sql(schema)}.event
 			WHERE activity_id = ${activityId}
 				AND event = 'timer'
 				AND ("timestamp" < ${keepStartIso} OR "timestamp" > ${keepEndIso})
@@ -234,13 +235,13 @@ trimRoutes.post("/:id/trim", async (c) => {
 		// c. Delete laps that lost all their records, then recompute the boundary lap.
 		if (removedLapNumbers.length > 0) {
 			await tx`
-				DELETE FROM ${sql(SCHEMA)}.lap
+				DELETE FROM ${sql(schema)}.lap
 				WHERE activity_id = ${activityId}
 					AND number IN ${tx(removedLapNumbers)}
 			`;
 		}
 		await tx`
-			UPDATE ${sql(SCHEMA)}.lap
+			UPDATE ${sql(schema)}.lap
 			SET
 				total_distance = ${boundaryDistance},
 				total_timer_time = ${boundaryMoving},
@@ -253,7 +254,7 @@ trimRoutes.post("/:id/trim", async (c) => {
 
 		// d. Recompute + update the session row.
 		await tx`
-			UPDATE ${sql(SCHEMA)}.session
+			UPDATE ${sql(schema)}.session
 			SET
 				total_distance = ${summary.totalDistance},
 				total_elapsed_time = ${summary.totalElapsedTime},
@@ -271,7 +272,7 @@ trimRoutes.post("/:id/trim", async (c) => {
 
 		// e. Single-session: sync the activity totals to the lone session.
 		await tx`
-			UPDATE ${sql(SCHEMA)}.activity
+			UPDATE ${sql(schema)}.activity
 			SET
 				adjusted_distance = ${summary.totalDistance},
 				adjusted_duration = ${summary.totalTimerTime}
@@ -282,21 +283,21 @@ trimRoutes.post("/:id/trim", async (c) => {
 	});
 
 	// Invalidate the on-disk elevation cache (record count/positions changed).
-	await invalidateActivityElevationCache(SCHEMA, activityId);
+	await invalidateActivityElevationCache(schema, activityId);
 
 	let sqlString: string | null = null;
 	if (body.debugSql === true && process.env.NODE_ENV !== "production") {
 		const lapDeleteSql =
 			removedLapNumbers.length > 0
-				? `DELETE FROM ${SCHEMA}.lap WHERE activity_id = ${activityId} AND number IN (${removedLapNumbers.join(", ")}); `
+				? `DELETE FROM ${schema}.lap WHERE activity_id = ${activityId} AND number IN (${removedLapNumbers.join(", ")}); `
 				: "";
 		sqlString = [
-			`DELETE FROM ${SCHEMA}.record WHERE activity_id = ${activityId} AND ("timestamp" < '${keepStartIso}' OR "timestamp" > '${keepEndIso}'); `,
-			`DELETE FROM ${SCHEMA}.event WHERE activity_id = ${activityId} AND event = 'timer' AND ("timestamp" < '${keepStartIso}' OR "timestamp" > '${keepEndIso}'); `,
+			`DELETE FROM ${schema}.record WHERE activity_id = ${activityId} AND ("timestamp" < '${keepStartIso}' OR "timestamp" > '${keepEndIso}'); `,
+			`DELETE FROM ${schema}.event WHERE activity_id = ${activityId} AND event = 'timer' AND ("timestamp" < '${keepStartIso}' OR "timestamp" > '${keepEndIso}'); `,
 			lapDeleteSql,
-			`UPDATE ${SCHEMA}.lap SET total_distance = ${boundaryDistance}, total_timer_time = ${boundaryMoving}, total_ascent = ${boundaryElev.ascentM}, total_descent = ${boundaryElev.descentM}, avg_heart_rate = ${JSON.stringify(boundaryAgg.avgHr)}, max_heart_rate = ${JSON.stringify(boundaryAgg.maxHr)} WHERE activity_id = ${activityId} AND number = ${boundaryLap}; `,
-			`UPDATE ${SCHEMA}.session SET total_distance = ${summary.totalDistance}, total_elapsed_time = ${summary.totalElapsedTime}, total_timer_time = ${summary.totalTimerTime}, total_ascent = ${summary.totalAscent}, total_descent = ${summary.totalDescent}, avg_heart_rate = ${JSON.stringify(summary.avgHeartRate)}, max_heart_rate = ${JSON.stringify(summary.maxHeartRate)}, avg_speed = ${JSON.stringify(nextAvgSpeed)}, enhanced_avg_speed = ${JSON.stringify(nextEnhancedAvgSpeed)}, avg_power = ${JSON.stringify(nextAvgPower)}, num_laps = ${numLaps} WHERE session_id = ${session.sessionId}; `,
-			`UPDATE ${SCHEMA}.activity SET adjusted_distance = ${summary.totalDistance}, adjusted_duration = ${summary.totalTimerTime} WHERE activity_id = ${activityId};`,
+			`UPDATE ${schema}.lap SET total_distance = ${boundaryDistance}, total_timer_time = ${boundaryMoving}, total_ascent = ${boundaryElev.ascentM}, total_descent = ${boundaryElev.descentM}, avg_heart_rate = ${JSON.stringify(boundaryAgg.avgHr)}, max_heart_rate = ${JSON.stringify(boundaryAgg.maxHr)} WHERE activity_id = ${activityId} AND number = ${boundaryLap}; `,
+			`UPDATE ${schema}.session SET total_distance = ${summary.totalDistance}, total_elapsed_time = ${summary.totalElapsedTime}, total_timer_time = ${summary.totalTimerTime}, total_ascent = ${summary.totalAscent}, total_descent = ${summary.totalDescent}, avg_heart_rate = ${JSON.stringify(summary.avgHeartRate)}, max_heart_rate = ${JSON.stringify(summary.maxHeartRate)}, avg_speed = ${JSON.stringify(nextAvgSpeed)}, enhanced_avg_speed = ${JSON.stringify(nextEnhancedAvgSpeed)}, avg_power = ${JSON.stringify(nextAvgPower)}, num_laps = ${numLaps} WHERE session_id = ${session.sessionId}; `,
+			`UPDATE ${schema}.activity SET adjusted_distance = ${summary.totalDistance}, adjusted_duration = ${summary.totalTimerTime} WHERE activity_id = ${activityId};`,
 		].join("");
 	}
 

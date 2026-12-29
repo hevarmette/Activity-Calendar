@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import sql, { assertPrimaryWriteSchema, resolveReadSchema, SCHEMA, UnknownSchemaError } from "../db.js";
+import sql, { assertPrimaryWriteSchema, getPrimarySchema, resolveReadSchema, UnknownSchemaError } from "../db.js";
 
 export const lengthsRoutes = new Hono();
 
@@ -58,8 +58,9 @@ lengthsRoutes.patch("/:lengthId", async (c) => {
 
 	if (Object.keys(colMap).length === 0) return c.json({ success: true });
 
+	const schema = getPrimarySchema();
 	await sql`
-		UPDATE ${sql(SCHEMA)}.length SET ${sql(colMap)} WHERE length_id = ${lengthId}
+		UPDATE ${sql(schema)}.length SET ${sql(colMap)} WHERE length_id = ${lengthId}
 	`;
 	return c.json({ success: true });
 });
@@ -88,6 +89,7 @@ lengthsRoutes.post("/combine", async (c) => {
 		throw err;
 	}
 	const { lengthIds } = combineSchema.parse(await c.req.json());
+	const schema = getPrimarySchema();
 
 	const result = await sql.begin(async (tx) => {
 		// Fetch the selected lengths so we can pick the earliest (lowest
@@ -98,7 +100,7 @@ lengthsRoutes.post("/combine", async (c) => {
 			SELECT length_id, message_index,
 				COALESCE(total_timer_time, 0) AS total_timer_time,
 				COALESCE(total_strokes, 0) AS total_strokes
-			FROM ${sql(SCHEMA)}.length
+			FROM ${sql(schema)}.length
 			WHERE length_id = ANY(${lengthIds})
 			ORDER BY message_index ASC
 		`;
@@ -111,12 +113,12 @@ lengthsRoutes.post("/combine", async (c) => {
 		const totalStrokes = rows.reduce((acc, r) => acc + Number(r.total_strokes), 0);
 
 		await tx`
-			UPDATE ${sql(SCHEMA)}.length
+			UPDATE ${sql(schema)}.length
 			SET total_timer_time = ${totalTime}, total_strokes = ${totalStrokes}
 			WHERE length_id = ${keep.length_id}
 		`;
 		await tx`
-			DELETE FROM ${sql(SCHEMA)}.length WHERE length_id = ANY(${deleteIds})
+			DELETE FROM ${sql(schema)}.length WHERE length_id = ANY(${deleteIds})
 		`;
 		return { keepId: keep.length_id, totalTimerTime: totalTime, totalStrokes };
 	});

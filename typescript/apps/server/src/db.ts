@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import postgres from "postgres";
 
 export type SslOption = false | "require";
@@ -55,7 +56,7 @@ const sharedOptions = {
 	},
 };
 
-const sql = databaseUrl
+export const rootSql = databaseUrl
 	? postgres(databaseUrl, sharedOptions)
 	: postgres({
 			host: process.env.DB_HOST || "localhost",
@@ -66,36 +67,88 @@ const sql = databaseUrl
 			...sharedOptions,
 		});
 
-/** Gracefully close all Postgres pool connections during server shutdown. */
-export async function closeDb(): Promise<void> {
-	await sql.end({ timeout: 5 });
+export interface RequestDbContext {
+	tx: postgres.TransactionSql;
+	primarySchema: string;
+	compareSchemas: readonly string[];
 }
 
-export const SCHEMA = process.env.DB_SCHEMA || "public";
+const requestStorage = new AsyncLocalStorage<RequestDbContext>();
+
+/** Run `fn` with a request-scoped transaction (`SET LOCAL ROLE`) and schema allowlist. */
+export function runWithRequestDb<T>(ctx: RequestDbContext, fn: () => Promise<T>): Promise<T> {
+	return requestStorage.run(ctx, fn);
+}
+
+/** Validate a Postgres schema/role identifier fragment before `SET LOCAL ROLE`. */
+export function isValidPgIdentifier(name: string): boolean {
+	return /^[a-z_][a-z0-9_]*$/.test(name);
+}
+
+/** Gracefully close all Postgres pool connections during server shutdown. */
+export async function closeDb(): Promise<void> {
+	await rootSql.end({ timeout: 5 });
+}
+
+export const DEFAULT_SCHEMA = process.env.DB_SCHEMA || "public";
 
 /**
  * Additional schemas that read-only routes are allowed to target via the
  * optional `?schema=` query parameter (Feature #6 — cross-schema comparison).
  *
- * Parsed from the comma-separated `DB_COMPARE_SCHEMAS` env var: each entry is
- * trimmed, empty entries are dropped, and the primary {@link SCHEMA} is excluded
- * (it is always readable without opting in). The result is frozen so the
- * allowlist cannot be mutated at runtime.
+ * Used as the local-dev fallback when no per-user `AsyncLocalStorage` context
+ * is active (i.e. when Cloudflare Access is bypassed).
  */
-export const COMPARE_SCHEMAS: readonly string[] = Object.freeze(
+export const DEFAULT_COMPARE_SCHEMAS: readonly string[] = Object.freeze(
 	(process.env.DB_COMPARE_SCHEMAS || "")
 		.split(",")
 		.map((s) => s.trim())
-		.filter((s) => s.length > 0 && s !== SCHEMA)
+		.filter((s) => s.length > 0 && s !== DEFAULT_SCHEMA)
 		// De-duplicate while preserving order.
 		.filter((s, i, arr) => arr.indexOf(s) === i),
 );
 
+/** Return the active user's primary read/write schema (or `DEFAULT_SCHEMA` in dev). */
+export function getPrimarySchema(): string {
+	return requestStorage.getStore()?.primarySchema ?? DEFAULT_SCHEMA;
+}
+
+/** Return the active user's read-only comparison schemas. */
+export function getCompareSchemas(): readonly string[] {
+	return requestStorage.getStore()?.compareSchemas ?? DEFAULT_COMPARE_SCHEMAS;
+}
+
 /**
- * Set of every schema name a read route may resolve to: the primary
- * {@link SCHEMA} plus each entry in {@link COMPARE_SCHEMAS}.
+ * Look up a user's primary schema and all other comparison schemas from `public.user_schemas`.
+ * Returns `null` if the email is not registered.
  */
-const READ_SCHEMA_ALLOWLIST: ReadonlySet<string> = new Set([SCHEMA, ...COMPARE_SCHEMAS]);
+export async function resolveUserSchemas(
+	email: string,
+): Promise<{ primarySchema: string; compareSchemas: string[] } | null> {
+	const normalized = email.trim().toLowerCase();
+	if (!normalized) return null;
+
+	const rows = await rootSql<{ primarySchema: string }[]>`
+		SELECT primary_schema
+		FROM public.user_schemas
+		WHERE email = ${normalized}
+		LIMIT 1
+	`;
+	const primarySchema = rows[0]?.primarySchema?.trim().toLowerCase();
+	if (!primarySchema) return null;
+
+	const compareRows = await rootSql<{ primarySchema: string }[]>`
+		SELECT DISTINCT primary_schema
+		FROM public.user_schemas
+		WHERE primary_schema <> ${primarySchema}
+		ORDER BY primary_schema
+	`;
+	const compareSchemas = compareRows
+		.map((row) => row.primarySchema.trim().toLowerCase())
+		.filter(Boolean);
+
+	return { primarySchema, compareSchemas };
+}
 
 /**
  * Thrown when a requested schema name is not part of the read allowlist.
@@ -132,33 +185,42 @@ export class UnknownSchemaError extends Error {
  * @throws {UnknownSchemaError} If `requested` is non-empty and not allowlisted.
  */
 export function resolveReadSchema(requested?: string): string {
-	if (requested === undefined || requested === "") return SCHEMA;
-	if (READ_SCHEMA_ALLOWLIST.has(requested)) return requested;
+	const primary = getPrimarySchema();
+	if (requested === undefined || requested === "") return primary;
+	if (requested === primary || getCompareSchemas().includes(requested)) return requested;
 	throw new UnknownSchemaError(requested);
 }
 
 /**
  * Guard a write route against a mismatched `?schema=` query parameter.
  *
- * Every INSERT/UPDATE/DELETE is pinned to the primary {@link SCHEMA}; there is
- * no cross-schema write path. A client viewing an allowlisted comparison schema
- * (Feature #6/#7) that issues a mutation while carrying that schema's name in
- * `?schema=` would otherwise silently write to the primary schema using the
- * wrong target's ids. To make that failure explicit rather than silent, write
- * handlers call this at the top of the handler:
- *
- * - `undefined` or empty input → allowed (the default primary target).
- * - A value equal to the primary {@link SCHEMA} → allowed (harmless no-op).
- * - Anything else → throws {@link UnknownSchemaError} so the route can return a
- *   `400` instead of writing to the wrong place.
- *
- * @param requested - The raw `?schema=` query value, if any.
- * @throws {UnknownSchemaError} If `requested` is non-empty and not the primary schema.
+ * Every INSERT/UPDATE/DELETE is pinned to the active user's primary schema;
+ * there is no cross-schema write path.
  */
 export function assertPrimaryWriteSchema(requested?: string): void {
-	if (requested !== undefined && requested !== "" && requested !== SCHEMA) {
+	const primary = getPrimarySchema();
+	if (requested !== undefined && requested !== "" && requested !== primary) {
 		throw new UnknownSchemaError(requested);
 	}
 }
+
+const sql = new Proxy(rootSql, {
+	apply(target, thisArg, argArray) {
+		const active = requestStorage.getStore()?.tx ?? target;
+		return Reflect.apply(active as unknown as (...args: unknown[]) => unknown, thisArg, argArray);
+	},
+	get(target, prop, receiver) {
+		const tx = requestStorage.getStore()?.tx;
+		if (tx) {
+			if (prop === "begin") {
+				return (cb: (nestedTx: postgres.TransactionSql) => unknown) => tx.savepoint(cb);
+			}
+			const val = Reflect.get(tx, prop, tx);
+			return typeof val === "function" ? val.bind(tx) : val;
+		}
+		const val = Reflect.get(target, prop, target);
+		return typeof val === "function" ? val.bind(target) : val;
+	},
+}) as postgres.Sql;
 
 export default sql;
